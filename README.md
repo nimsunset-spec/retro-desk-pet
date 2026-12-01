@@ -18,6 +18,9 @@ A tiny, fully offline desktop companion built with Python and PyQt6. The pet flo
 - Intent-aware emotional dialogue with supportive, playful, sleepy, and sarcastic tones plus anti-repeat response history.
 - Periodic, rate-limited proactive alerts for system and pet status.
 - Optional **Start with Windows** setting in the pet's right-click menu.
+- A calm **Work Mode / Chill Mode** switch with a 25-minute focus sprint, an open-ended focus option, and gentle distraction callouts only during Work Mode.
+- A one-line current goal and sprint timer, persistent daily work/entertainment/game/idle summaries, and an on-demand end-of-day recap.
+- Multi-day familiarity that grows from active days and completed focus sprints rather than points or rewards.
 
 ## Privacy and offline operation
 
@@ -74,10 +77,10 @@ A desktop session is required for the transparent overlay. Some Linux window man
 ## Architecture
 
 ```text
-main.py                 Application wiring, background workers, and activity reactions
-ui/pet_window.py        Animated transparent pet, dragging, context menu, tray icon
+main.py                 Application wiring, background workers, modes, and focus timers
+ui/pet_window.py        Animated pet, one-line focus status, context menu, and tray
 ui/chat_bubble.py       Auto-hiding pixel speech panel and chat input
-core/memory.py          SQLite state, decay, care actions, and chat history
+core/memory.py          SQLite state, daily activity totals, goals, sprints, and familiarity
 core/sensors.py         Fast foreground events, periodic telemetry, Windows toast listener
 core/resources.py       Source and PyInstaller resource path resolution
 brain/dataset.json      Intent examples, response pools, and alert templates

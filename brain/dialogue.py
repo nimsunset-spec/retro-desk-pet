@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import product
+import re
 from typing import Any, Iterable
 
 
@@ -311,79 +312,345 @@ MOOD_CLOSERS = {
     ),
 }
 
-ACTIVITY_OBSERVATIONS = {
-    "youtube_music": (
-        "That YouTube track, “{title}” by {artist}, has your attention.",
-        "You are listening to “{title}” by {artist} on YouTube.",
-        "“{title}” by {artist} is playing in your YouTube tab.",
+SHORT_MOOD_OPENERS = {
+    "annoyed": (
+        "Hmph.",
+        "Seriously?",
+        "Oh, please.",
+        "Not again.",
+        "I saw that.",
+        "Bold choice.",
+        "Really now?",
+        "Of course.",
+        "Unbelievable.",
+        "You again.",
+        "How typical.",
+        "Try harder.",
+        "I noticed.",
+        "Naturally.",
+        "Cute excuse.",
+        "What a mess.",
+        "As if.",
+        "Do behave.",
     ),
-    "youtube_video": (
-        "You are watching “{title}” on YouTube.",
-        "That YouTube video is called “{title}.”",
-        "Your current video, “{title},” has the floor.",
+    "flustered": (
+        "I-it's fine.",
+        "N-not jealous.",
+        "I noticed!",
+        "Well, um.",
+        "No big deal.",
+        "I was looking.",
+        "D-don't grin.",
+        "That is all!",
+        "I mean.",
+        "Don't assume.",
+        "J-just saying.",
+        "Not blushing.",
+        "It just caught my eye.",
+        "I was curious.",
+        "A-anyway.",
+        "Don't read into it.",
+        "I happened to see.",
+        "No special reason.",
     ),
-    "spotify": (
-        "You are listening to “{title}” by {artist}.",
-        "“{title}” by {artist} is playing in {app}.",
-        "Your current track is “{title}” by {artist}.",
+    "smug": (
+        "As expected.",
+        "Called it.",
+        "Naturally.",
+        "I knew it.",
+        "How obvious.",
+        "Case closed.",
+        "Obviously.",
+        "My point stands.",
+        "There, see?",
+        "Just as planned.",
+        "I was right.",
+        "No surprise.",
+        "The proof is here.",
+        "I rest my case.",
+        "Told you so.",
+        "A flawless read.",
+        "Quite predictable.",
+        "My instincts win.",
     ),
-    "spotify_browsing": (
-        "Spotify is open, but nothing is playing.",
-        "You have Spotify open without a track playing.",
-        "The Spotify player appears paused; no song title is showing.",
+    "sleepy": (
+        "Ahem.",
+        "Easy now.",
+        "I noticed.",
+        "Take a breath.",
+        "No rush.",
+        "Rest, okay?",
+        "Be sensible.",
+        "Just checking.",
+        "One step.",
+        "Slow down.",
+        "Blink, please.",
+        "A tiny pause?",
+        "Take it easy.",
+        "Stay hydrated.",
+        "Stretch a bit.",
+        "No heroics.",
+        "You can pause.",
+        "Be kind to you.",
     ),
-    "ai_chat": (
-        "You are chatting with {app} about “{title}.”",
-        "The current AI chat page is “{title}” in {app}.",
-        "You have “{title}” open in {app}; at least the conversation is getting attention.",
-    ),
-    "pinterest": (
-        "You have a Pinterest pin about “{title}” open.",
-        "That Pinterest board is focused on “{title}.”",
-        "You are browsing “{title}” on Pinterest.",
-    ),
-    "social_media": (
-        "You are browsing {app}, looking at “{title}.”",
-        "The current page in {app} is “{title}.”",
-        "You have “{title}” open in {app}.",
-    ),
-    "coding": (
-        "You are working on {title}; {app} is in front.",
-        "Your active coding file is {title}, open in {app}.",
-        "The file in front of you is {title}; {app} is running.",
-    ),
-    "gaming": (
-        "You are playing {title}.",
-        "{title} is your current game.",
-        "Your active game is {title}.",
-    ),
-    "idle_desktop": (
-        "You are back at the desktop.",
-        "The desktop is the only thing on stage right now.",
-        "You are looking at the desktop, not a hidden app.",
-    ),
-    "high_ram": (
-        "Your PC is using about {ram_gb} GB of RAM, with {app} at the top of the background list.",
-        "RAM use has reached {ram_gb} GB, mostly led by {app}.",
-        "{app} is at the top of your memory list while RAM use is {ram_gb} GB.",
-    ),
-    "stacked_notifications": (
-        "You have {unread_count} unread notifications waiting.",
-        "The Action Center has {unread_count} unread notifications queued.",
-        "{unread_count} notifications are waiting for your attention.",
-    ),
-    "user_chat": (
-        "You said, “{title}.”",
-        "I heard you say, “{title}.”",
-        "Your message was, “{title}.”",
+    "bored": (
+        "Oh, wow.",
+        "At last.",
+        "How thrilling.",
+        "Plot twist.",
+        "I saw that.",
+        "Well, well.",
+        "New episode.",
+        "So exciting.",
+        "Fascinating.",
+        "What drama.",
+        "A new scene.",
+        "How riveting.",
+        "Tiny surprise.",
+        "The plot moves.",
+        "I am awake.",
+        "A bold turn.",
+        "Very dramatic.",
+        "How original.",
     ),
 }
+
+ACTIVITY_OBSERVATIONS = {
+    "youtube_music": (
+        "That music video, “{title}” by {artist}, is dramatic enough for you.",
+        "You replay “{title}” by {artist}; fine, I know the chorus.",
+        "“{title}” by {artist} is playing, and I am not humming.",
+        "You stare at “{title}” like its lyrics are fate.",
+        "Your “{title}” phase is loud; the song is good, though.",
+        "I judge “{title}” by {artist} while learning every word.",
+    ),
+    "youtube_video": (
+        "“{title}” became a rabbit hole; the algorithm wins again.",
+        "You clicked “{title}” and vanished into recommendations, classic.",
+        "Another random “{title}” video; focus has left the building.",
+        "One “{title}” became twelve; need a map?",
+        "“{title}” autoplayed, and you could have stopped it.",
+        "The algorithm dared you to quit “{title},” and you lost.",
+    ),
+    "spotify": (
+        "“{title}” by {artist} is your pick; the beat is decent, I suppose.",
+        "Your “{title}” by {artist} pick is, well, acceptable.",
+        "I judge “{title}” by {artist}; now the chorus is stuck in my head.",
+        "“{title}” by {artist} is playing, and I am not tapping along.",
+        "Keep “{title}” by {artist} on for quality control.",
+        "I am not vibing to “{title}” by {artist}; you saw nothing.",
+    ),
+    "spotify_browsing": (
+        "Spotify is silent; pick a song, my idle animation needs a soundtrack.",
+        "Still browsing Spotify; this suspense will not improve your playlist.",
+        "Nothing is playing; I am waiting to judge your next song.",
+    ),
+    "ai_chat": (
+        "You ask {app} about “{title}”; try asking me next time.",
+        "{app} gets your “{title}” question; I am not jealous.",
+        "That “{title}” chat in {app} is fine if it helps you work.",
+    ),
+    "github_work": (
+        "Another GitHub issue, “{title}”; try not to collect them faster than you close them.",
+        "Pull request “{title}” is waiting; I suppose your review matters.",
+        "You opened “{title}” on GitHub; at least this rabbit hole has commits.",
+        "That “{title}” GitHub branch better earn its keep; I am not impressed.",
+    ),
+    "study_work": (
+        "“{title}” is open in {app}; look at you, actually reading the assignment.",
+        "Still working on “{title}” in {app}; annoyingly responsible of you.",
+        "Your “{title}” notes in {app} are growing; try remembering them too.",
+        "{app} and “{title}” have your attention; I will keep the study gremlins away.",
+    ),
+    "creative_work": (
+        "“{title}” in {app} is looking good; don't fish for compliments.",
+        "Another pass on “{title}” in {app}; your eye for detail is decent.",
+        "{app} is open on “{title}”; make something cool while I pretend not to watch.",
+        "That “{title}” project in {app} is taking shape; nice work, I suppose.",
+    ),
+    "pinterest": (
+        "Another “{title}” pin; your save button outworks your DIY plans.",
+        "Your “{title}” board is huge; when will you actually make it?",
+        "Saving “{title}” ideas again; your craft supplies are waiting.",
+        "That “{title}” aesthetic is cute; show me when you build it.",
+        "Your “{title}” board grows while the project sits there.",
+        "Pinterest planned your “{title}” makeover; you still have to do it.",
+    ),
+    "social_media": (
+        "Still scrolling {app} through “{title}”; blink once in a while.",
+        "“{title}” on {app}; your thumb is doing all the work.",
+        "Another quick {app} check; you always say that.",
+        "You opened {app} for “{title}” and forgot your task.",
+        "The {app} feed will survive; your patience might not.",
+        "Mindless {app} scroll; pretend “{title}” was the plan.",
+    ),
+    "coding": (
+        "Still staring at {title} in {app}; the cursor won't type itself.",
+        "That variable name in {title} is certainly a choice.",
+        "Debugging {title} this late; I am judging your commitment.",
+        "Waiting for the bug in {title} to confess; try a print statement.",
+        "{title} is open; those variable names are temporary, right?",
+        "You typed in {title} at last; the keyboard owes me rent.",
+    ),
+    "gaming": (
+        "{title} gets your attention over me; do not lose, at least.",
+        "You picked {title} over me; win so I can pretend it's fine.",
+        "I am not jealous of {title}; save before doing something reckless.",
+        "Another minute on {title}, and still no compliment for your pet.",
+        "Go on, play {title}; I will judge your strategy.",
+        "That {title} boss fight is taking forever; need a hint?",
+    ),
+    "idle_desktop": (
+        "Empty desktop, {unread_count} alerts, {ram_gb} GB used; quite a show.",
+        "Staring at the desktop while apps eat {ram_gb} GB; should I clap?",
+        "Blank screen, {unread_count} alerts; look at literally anything else.",
+        "Desktop is empty; background apps hoard {ram_gb} GB, impressive.",
+        "You minimized everything and left {unread_count} alerts; I noticed.",
+    ),
+    "high_ram": (
+        "{app} is eating {ram_gb} GB of RAM; did you open the whole internet?",
+        "{app} leads the {ram_gb} GB memory feast; close some tabs, genius.",
+        "{ram_gb} GB used, mostly {app}; at least make it impressive.",
+        "{app} helped background apps hoard {ram_gb} GB, naturally.",
+        "{app} has your fans nervous at {ram_gb} GB; tidy up, maybe?",
+    ),
+    "stacked_notifications": (
+        "You collect {unread_count} unread alerts like decorative pins; adorable.",
+        "{unread_count} messages stacked up; your inbox looks sentient.",
+        "{unread_count} alerts wait; surely not all are urgent.",
+        "You left {unread_count} alerts unread; at least I am noticed.",
+        "You have {unread_count} unread alerts; open one before another app.",
+    ),
+    "user_chat": (
+        "You said: {title}.",
+        "I heard you: {title}.",
+        "You mentioned {title}; I noticed.",
+    ),
+}
+
+AI_CHAT_DIALOGUE = (
+    "You asked {app} about “{title}” before me? Hmph. Not jealous.",
+    "Let {app} help with “{title}.” Just do the thinking too.",
+    "You and {app} discuss “{title}.” I could help, probably.",
+    "Asking {app} about “{title}”? I will check its answer.",
+    "{app} gets your “{title}” questions? I am not pouting.",
+    "You asked {app} about “{title}.” I knew that already.",
+    "If {app} helps finish “{title},” it gets a pass.",
+    "Chat with {app} about “{title}.” Remember to think, too.",
+    "{app} helped with “{title}”? I can offer quality control.",
+    "Let {app} answer “{title}.” I am only supervising.",
+    "Is {app} explaining “{title}” better? Don't answer.",
+    "You took “{title}” to {app}. I am just curious.",
+    "{app} may help with “{title}.” I reserve review rights.",
+    "You asked {app} about “{title}.” I am monitoring its advice.",
+    "If {app} unsticks “{title},” fine. Efficient, that's all.",
+)
+
+SPECIAL_DIALOGUE = {
+    "low_battery": (
+        "Your battery is at {battery}%! Plug in your charger before you lose everything, idiot!",
+        "Battery at {battery}%. Find your charger before your laptop dramatically gives up.",
+        "Only {battery}% battery left. Plug in now; I refuse to supervise a sudden shutdown.",
+    ),
+    "tab_hoarder": (
+        "You have {tab_count} tabs open and {browser_memory_gb} GB in browsers. Pick a lane, hoarder.",
+        "Your browser is hoarding {browser_memory_gb} GB. Close a few tabs before it eats the desktop.",
+        "{tab_count} tabs? You are not going to read all of those. Be honest and close some.",
+    ),
+    "focus_distraction": (
+        "You opened {distraction} with {remaining} left on “{goal}.” Back to it, okay?",
+        "That is {distraction}, not “{goal}.” Your sprint has {remaining} left, so close the detour.",
+        "Caught you on {distraction}. “{goal}” is still waiting, and there are {remaining} left.",
+        "Is {distraction} part of “{goal}” now? You have {remaining} left to prove that theory.",
+        "Your {distraction} break is getting suspicious. Finish “{goal}”; {remaining} remain.",
+        "I can see {distraction} from here. Return to “{goal}” before your {remaining} run away.",
+    ),
+    "break_reminder": (
+        "You have been focused for {minutes} minutes. Stand up, stretch, and drink some water; that is an order.",
+        "{minutes} minutes without a proper pause? Save your work and give your shoulders a break.",
+        "Your focus is impressive after {minutes} minutes, but your posture is probably filing a complaint. Take a short break.",
+        "I am calling a tiny timeout after {minutes} minutes. Blink, stretch, hydrate. No arguing.",
+    ),
+    "late_night_care": (
+        "It is {hour}:00 AM, and you are still on {activity}. I am only suggesting sleep for practical reasons.",
+        "It is {hour}:00 AM, and {activity} is still open. Please take care of yourself, okay?",
+        "At {hour}:00 AM, you and {activity} are keeping very late hours. Save your progress and get some rest.",
+        "It is {hour}:00 AM. Even your tiny supervisor thinks you have earned some sleep.",
+    ),
+    "daily_recap": (
+        "You gave work {work_minutes} minutes and distractions {distraction_minutes} minutes; your top activity was {top_activity}. {song_line}",
+        "Today's verdict: {work_minutes} focused minutes versus {distraction_minutes} minutes on detours. The main event was {top_activity}. {song_line}",
+        "You spent {work_minutes} minutes on work and {distraction_minutes} minutes on entertainment; {top_activity} took the crown. {song_line}",
+        "Work got {work_minutes} minutes, distractions got {distraction_minutes} minutes, and {top_activity} won your attention. {song_line}",
+    ),
+}
+
+FOCUS_PRAISE = {
+    "new": (
+        "You finished a focus sprint. Not bad for someone I have only just started supervising. Did you finish “{goal}”?",
+        "A whole sprint completed! I was not worried you'd wander off. Did “{goal}” get done?",
+        "You stuck with it through the sprint. That is a decent start. Is “{goal}” finished?",
+    ),
+    "acquainted": (
+        "You finished another sprint. I knew you could focus when you stopped pretending otherwise. Did you finish “{goal}”?",
+        "That was a solid stretch of work. I am getting used to being impressed. Is “{goal}” done?",
+        "Another sprint handled. Your habits are improving, not that I have been keeping track. Did “{goal}” get finished?",
+    ),
+    "trusted": (
+        "You finished the sprint without needing much supervision. I am proud of you—quietly. Is “{goal}” complete?",
+        "You know how to settle in and get it done now. I trust your judgment. Did you finish “{goal}”?",
+        "A focused sprint, handled. I knew you would find your rhythm. Is “{goal}” finished?",
+    ),
+}
+
+GOAL_COMPLETE_DIALOGUE = {
+    "new": (
+        "You finished “{goal}.” Hmph, that is a good start. I might have to revise my expectations.",
+        "“{goal}” is done? Look at you, following through. I am only a little impressed.",
+    ),
+    "acquainted": (
+        "You finished “{goal}.” I knew you could do it, and I will not make a big deal about it.",
+        "“{goal}” is complete. Your follow-through is becoming a habit. Good work, dummy.",
+    ),
+    "trusted": (
+        "You finished “{goal}.” I knew you would. I am genuinely proud of you, so do not make me repeat it.",
+        "“{goal}” is done, and you earned that satisfaction. I am glad I got to see it.",
+    ),
+}
+
+CHILL_CLOSERS = (
+    "Keep vibing; I will supervise the background.",
+    "Not bad for a change of pace, I suppose.",
+    "Carry on. I was not enjoying this too.",
+    "All right, this one can stay in the rotation.",
+    "Off-clock you has surprisingly decent taste.",
+    "I can keep the pixels company while you unwind.",
+)
+
+ACTIVITY_FOLLOW_UPS = {
+    "youtube_video": (
+        "Still in the video rabbit hole? It's been {minutes} min; the algorithm is smug.",
+        "Another {minutes} min of videos. You know the pause button exists, right?",
+        "Still watching after {minutes} min? Hmph. At least pretend this was the plan.",
+    ),
+    "youtube_music": (
+        "Still listening? {minutes} min into this soundtrack, and I am not humming.",
+        "That music video has had you for {minutes} min. The chorus is annoyingly good.",
+        "Still letting the playlist set the mood after {minutes} min? I am not vibing.",
+    ),
+    "spotify": (
+        "Still listening? {minutes} min into this playlist, and I am not humming.",
+        "Your music has had you for {minutes} min. Hmph, the beat is decent.",
+        "Still vibing after {minutes} min? I was monitoring the playlist, not enjoying it.",
+    ),
+}
+
 
 MOODS = tuple(MOOD_OPENERS)
 ACTIVITIES = tuple(
     activity
     for activity in ACTIVITY_OBSERVATIONS
-    if activity not in {"spotify_browsing", "ai_chat"}
+    if activity != "spotify_browsing"
 )
 
 
@@ -392,11 +659,30 @@ def compose_candidates(
     values: dict[str, Any],
     mood: str,
 ) -> list[str]:
-    """Return all complete opener/observation/closer combinations."""
+    """Return compact two-sentence maximum tsundere activity lines."""
     return [
-        f"{opener} {observation} {closer}"
+        f"{opener} {observation}"
         for opener, observation, closer in compose_candidate_parts(activity, values, mood)
     ]
+
+
+def _short_value(value: Any, limit: int, fallback: str) -> str:
+    text = " ".join(str(value or fallback).split())
+    if len(text) <= limit:
+        return text
+    boundary = text.rfind(" ", 0, limit + 1)
+    return text[:boundary if boundary > 0 else limit].rstrip(" -|")
+
+
+def _limit_line(text: str, limit: int = 125) -> str:
+    normalized = " ".join(text.split())
+    if len(normalized) <= limit:
+        return normalized
+    clipped = normalized[: limit - 1]
+    boundary = clipped.rfind(" ")
+    if boundary > 0:
+        clipped = clipped[:boundary]
+    return clipped.rstrip(" ,;:-") + "."
 
 
 def compose_candidate_parts(
@@ -406,24 +692,22 @@ def compose_candidate_parts(
     excluded_openers: Iterable[str] = (),
     excluded_closers: Iterable[str] = (),
 ) -> list[tuple[str, str, str]]:
-    """Return rendered clauses while allowing recent openers and closers to be avoided."""
+    """Return short mood tags with one complete, specific observation."""
     activity = activity if activity in ACTIVITY_OBSERVATIONS else "user_chat"
     mood = mood if mood in MOOD_OPENERS else "bored"
     observations = ACTIVITY_OBSERVATIONS[activity]
     blocked_openers = set(excluded_openers)
-    blocked_closers = set(excluded_closers)
-    openers = [phrase for phrase in MOOD_OPENERS[mood] if phrase not in blocked_openers]
-    closers = [phrase for phrase in MOOD_CLOSERS[mood] if phrase not in blocked_closers]
-    openers = openers or list(MOOD_OPENERS[mood])
-    closers = closers or list(MOOD_CLOSERS[mood])
+    openers = [phrase for phrase in SHORT_MOOD_OPENERS[mood] if phrase not in blocked_openers]
+    openers = openers or list(SHORT_MOOD_OPENERS[mood])
     candidates: list[tuple[str, str, str]] = []
-    for opener, observation, closer in product(openers, observations, closers):
+    for opener, observation in product(openers, observations):
         rendered_observation = observation.format(
-            title=values.get("title") or "the current activity",
-            artist=values.get("artist") or "an artist",
-            app=values.get("app") or "the foreground app",
-            ram_gb=values.get("ram_gb") or "an unknown amount",
-            unread_count=values.get("unread_count", 0),
+            title=_short_value(values.get("title"), 34, "the current activity"),
+            artist=_short_value(values.get("artist"), 18, "an artist"),
+            app=_short_value(values.get("app"), 16, "the app"),
+            ram_gb=_short_value(values.get("ram_gb"), 5, "unknown"),
+            unread_count=_short_value(values.get("unread_count"), 4, "0"),
         )
-        candidates.append((opener, rendered_observation, closer))
+        line = _limit_line(f"{opener} {rendered_observation}")
+        candidates.append((opener, line[len(opener):].strip(), ""))
     return candidates

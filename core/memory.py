@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from contextlib import closing, contextmanager
+from datetime import date, datetime, time as datetime_time, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -24,7 +25,7 @@ class PetMemory:
         "pet": (0.0, 0.0, 12.0, 5),
         "play": (5.0, -12.0, 18.0, 8),
     }
-    _SCHEMA_VERSION = 4
+    _SCHEMA_VERSION = 5
 
     def __init__(self, database_path: str | Path | None = None, pet_name: str = "Pixel") -> None:
         migrate_legacy_database = database_path is None
@@ -87,6 +88,49 @@ class PetMemory:
                     happiness REAL NOT NULL DEFAULT 80 CHECK (happiness BETWEEN 0 AND 100),
                     friendship_xp INTEGER NOT NULL DEFAULT 0 CHECK (friendship_xp >= 0),
                     last_updated REAL NOT NULL
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS daily_activity (
+                    day TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    app TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    is_song INTEGER NOT NULL DEFAULT 0,
+                    seconds REAL NOT NULL DEFAULT 0 CHECK (seconds >= 0),
+                    PRIMARY KEY (day, category, app, detail, is_song)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS activity_clock (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    category TEXT NOT NULL,
+                    app TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    is_song INTEGER NOT NULL DEFAULT 0,
+                    last_at REAL NOT NULL
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS companion_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    mode TEXT NOT NULL DEFAULT 'chill',
+                    manual_override INTEGER NOT NULL DEFAULT 0,
+                    current_goal TEXT NOT NULL DEFAULT '',
+                    goal_completed INTEGER NOT NULL DEFAULT 0,
+                    sprint_started_at REAL,
+                    sprint_duration_seconds INTEGER,
+                    work_started_at REAL
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS focus_sprints (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at REAL NOT NULL,
+                    ended_at REAL NOT NULL,
+                    duration_seconds REAL NOT NULL,
+                    completed INTEGER NOT NULL DEFAULT 0,
+                    goal TEXT NOT NULL DEFAULT ''
                 )"""
             )
             connection.execute(
@@ -204,6 +248,12 @@ class PetMemory:
                 """,
                 (pet_name.strip() or "Pixel", time.time()),
             )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO companion_state (id, mode)
+                VALUES (1, 'chill')
+                """
+            )
             connection.execute(f"PRAGMA user_version = {self._SCHEMA_VERSION}")
 
     @staticmethod
@@ -213,6 +263,10 @@ class PetMemory:
             "chat_logs",
             "activity_notifications",
             "system_notifications",
+            "daily_activity",
+            "activity_clock",
+            "companion_state",
+            "focus_sprints",
         }:
             raise ValueError(f"Unsupported migration table: {table}")
         return {
@@ -256,15 +310,25 @@ class PetMemory:
             (values["hunger"], values["energy"], values["happiness"], now),
         )
 
-    def get_stats(self) -> dict[str, Any]:
-        """Return current stats after applying time-based decay."""
+    def get_stats(self, persist_decay: bool = True) -> dict[str, Any]:
+        """Return current stats, optionally leaving decay persistence to the next action."""
         now = time.time()
         with self._connection() as connection:
-            self._apply_decay(connection, now)
+            if persist_decay:
+                self._apply_decay(connection, now)
             row = connection.execute("SELECT * FROM pet_stats WHERE id = 1").fetchone()
             if row is None:
                 raise RuntimeError("Pet stats were not initialized.")
             stats = dict(row)
+        if not persist_decay:
+            elapsed_hours = max(0.0, now - float(stats["last_updated"])) / 3600.0
+            stats.update(
+                {
+                    stat: self._bounded(float(stats[stat]) + rate * elapsed_hours)
+                    for stat, rate in self._DECAY_PER_HOUR.items()
+                }
+            )
+            stats["last_updated"] = now
         stats["level"] = 1 + stats["friendship_xp"] // 100
         return stats
 
@@ -445,6 +509,372 @@ class PetMemory:
                 """,
                 (normalized_activity, cleaned_detail, now),
             )
+
+    @staticmethod
+    def _activity_category(activity: str) -> str:
+        normalized = activity.casefold()
+        if normalized in {
+            "coding",
+            "terminal",
+            "ai_chat",
+            "productivity",
+            "github_work",
+            "study_work",
+            "creative_work",
+        }:
+            return "focus_work"
+        if normalized == "gaming":
+            return "gaming"
+        if normalized in {
+            "youtube_music",
+            "youtube_video",
+            "spotify",
+            "spotify_browsing",
+            "pinterest",
+            "social_media",
+            "browsing",
+        }:
+            return "entertainment_browsing"
+        return "idle"
+
+    @staticmethod
+    def _local_day(timestamp: float) -> date:
+        return datetime.fromtimestamp(timestamp).date()
+
+    def record_activity_time(
+        self,
+        activity: str,
+        detail: str = "",
+        app: str = "",
+        timestamp: float | None = None,
+    ) -> None:
+        """Accumulate sampled foreground time into local daily category/app totals."""
+        normalized_activity = activity.strip().lower()
+        if not re.fullmatch(r"[a-z0-9_]{1,48}", normalized_activity):
+            raise ValueError("Activity must be a short normalized category.")
+        now = time.time() if timestamp is None else float(timestamp)
+        category = self._activity_category(normalized_activity)
+        cleaned_app = " ".join((app or normalized_activity.replace("_", " ")).split())[:100]
+        cleaned_detail = " ".join(detail.split())[:220]
+        is_song = normalized_activity in {"spotify", "youtube_music"}
+
+        with self._connection() as connection:
+            previous = connection.execute(
+                "SELECT * FROM activity_clock WHERE id = 1"
+            ).fetchone()
+            if previous is None:
+                connection.execute(
+                    """
+                    INSERT INTO activity_clock
+                        (id, category, app, detail, is_song, last_at)
+                    VALUES (1, ?, ?, ?, ?, ?)
+                    """,
+                    (category, cleaned_app, cleaned_detail, int(is_song), now),
+                )
+                return
+
+            last_at = float(previous["last_at"])
+            if now <= last_at:
+                return
+            start_at = max(last_at, now - 60.0)
+            cursor = start_at
+            while cursor < now:
+                current_day = self._local_day(cursor)
+                midnight = datetime.combine(
+                    current_day + timedelta(days=1),
+                    datetime_time.min,
+                ).timestamp()
+                segment_end = min(now, midnight)
+                seconds = segment_end - cursor
+                connection.execute(
+                    """
+                    INSERT INTO daily_activity
+                        (day, category, app, detail, is_song, seconds)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(day, category, app, detail, is_song)
+                    DO UPDATE SET seconds = seconds + excluded.seconds
+                    """,
+                    (
+                        current_day.isoformat(),
+                        str(previous["category"]),
+                        str(previous["app"]),
+                        str(previous["detail"]),
+                        int(previous["is_song"]),
+                        seconds,
+                    ),
+                )
+                cursor = segment_end
+            connection.execute(
+                """
+                UPDATE activity_clock
+                SET category = ?, app = ?, detail = ?, is_song = ?, last_at = ?
+                WHERE id = 1
+                """,
+                (category, cleaned_app, cleaned_detail, int(is_song), now),
+            )
+
+    def daily_activity_summary(self, day: date | str | None = None) -> dict[str, Any]:
+        """Return today's local activity totals and ranked app/song details."""
+        target_day = (
+            date.today()
+            if day is None
+            else date.fromisoformat(day) if isinstance(day, str) else day
+        )
+        with self._connection() as connection:
+            category_rows = connection.execute(
+                """
+                SELECT category, SUM(seconds) AS seconds
+                FROM daily_activity
+                WHERE day = ?
+                GROUP BY category
+                """,
+                (target_day.isoformat(),),
+            ).fetchall()
+            app_rows = connection.execute(
+                """
+                SELECT app, SUM(seconds) AS seconds
+                FROM daily_activity
+                WHERE day = ?
+                GROUP BY app
+                ORDER BY seconds DESC, app
+                LIMIT 5
+                """,
+                (target_day.isoformat(),),
+            ).fetchall()
+            song_rows = connection.execute(
+                """
+                SELECT detail AS song, SUM(seconds) AS seconds
+                FROM daily_activity
+                WHERE day = ? AND is_song = 1 AND detail != ''
+                GROUP BY detail
+                ORDER BY seconds DESC, detail
+                LIMIT 5
+                """,
+                (target_day.isoformat(),),
+            ).fetchall()
+        categories = {
+            "focus_work": 0.0,
+            "entertainment_browsing": 0.0,
+            "gaming": 0.0,
+            "idle": 0.0,
+        }
+        categories.update(
+            {str(row["category"]): float(row["seconds"]) for row in category_rows}
+        )
+        return {
+            "day": target_day.isoformat(),
+            "category_seconds": categories,
+            "total_seconds": sum(categories.values()),
+            "top_apps": [dict(row) for row in app_rows],
+            "top_songs": [dict(row) for row in song_rows],
+        }
+
+    def get_companion_state(self) -> dict[str, Any]:
+        """Read the persisted mode, sprint, and one-line goal state."""
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM companion_state WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Companion state was not initialized.")
+        state = dict(row)
+        state["manual_override"] = bool(state["manual_override"])
+        state["goal_completed"] = bool(state["goal_completed"])
+        return state
+
+    def set_companion_mode(
+        self,
+        mode: str,
+        manual_override: bool,
+        sprint_seconds: int | None = None,
+        timestamp: float | None = None,
+    ) -> None:
+        """Persist a mode change and record an interrupted sprint if needed."""
+        if mode not in {"work", "chill"}:
+            raise ValueError("Companion mode must be 'work' or 'chill'.")
+        if sprint_seconds is not None and sprint_seconds <= 0:
+            raise ValueError("Sprint duration must be positive.")
+        now = time.time() if timestamp is None else float(timestamp)
+        with self._connection() as connection:
+            current = connection.execute(
+                "SELECT * FROM companion_state WHERE id = 1"
+            ).fetchone()
+            if current is None:
+                raise RuntimeError("Companion state was not initialized.")
+            started_at = current["sprint_started_at"]
+            if started_at is not None and mode == "chill":
+                started = float(started_at)
+                connection.execute(
+                    """
+                    INSERT INTO focus_sprints
+                        (started_at, ended_at, duration_seconds, completed, goal)
+                    VALUES (?, ?, ?, 0, ?)
+                    """,
+                    (
+                        started,
+                        now,
+                        max(0.0, now - started),
+                        str(current["current_goal"]),
+                    ),
+                )
+            sprint_started_at = now if mode == "work" else None
+            work_started_at = (
+                float(current["work_started_at"])
+                if mode == "work" and current["work_started_at"] is not None
+                else now if mode == "work" else None
+            )
+            connection.execute(
+                """
+                UPDATE companion_state
+                SET mode = ?, manual_override = ?, sprint_started_at = ?,
+                    sprint_duration_seconds = ?, work_started_at = ?
+                WHERE id = 1
+                """,
+                (
+                    mode,
+                    int(manual_override),
+                    sprint_started_at,
+                    sprint_seconds if sprint_started_at is not None else None,
+                    work_started_at,
+                ),
+            )
+
+    def set_current_goal(self, goal: str, timestamp: float | None = None) -> None:
+        """Set a short current task and mark it unfinished."""
+        cleaned = " ".join(goal.split())
+        if not cleaned:
+            raise ValueError("Current goal cannot be empty.")
+        if len(cleaned) > 160:
+            raise ValueError("Current goal must be 160 characters or fewer.")
+        with self._connection() as connection:
+            connection.execute(
+                """
+                UPDATE companion_state
+                SET current_goal = ?, goal_completed = 0
+                WHERE id = 1
+                """,
+                (cleaned,),
+            )
+
+    def complete_current_goal(self, timestamp: float | None = None) -> dict[str, Any]:
+        """Mark the current goal complete and close any running sprint as completed."""
+        now = time.time() if timestamp is None else float(timestamp)
+        with self._connection() as connection:
+            state = connection.execute(
+                "SELECT * FROM companion_state WHERE id = 1"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("Companion state was not initialized.")
+            started_at = state["sprint_started_at"]
+            if not bool(state["goal_completed"]) and started_at is not None:
+                started = float(started_at)
+                connection.execute(
+                    """
+                    INSERT INTO focus_sprints
+                        (started_at, ended_at, duration_seconds, completed, goal)
+                    VALUES (?, ?, ?, 1, ?)
+                    """,
+                    (
+                        started,
+                        now,
+                        max(0.0, now - started),
+                        str(state["current_goal"]),
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE companion_state
+                SET goal_completed = 1, sprint_started_at = NULL,
+                    sprint_duration_seconds = NULL, work_started_at = NULL
+                WHERE id = 1
+                """
+            )
+            return dict(state)
+
+    def finish_focus_sprint(self, completed: bool = False, timestamp: float | None = None) -> None:
+        """Close the current timed or open-ended sprint once."""
+        now = time.time() if timestamp is None else float(timestamp)
+        with self._connection() as connection:
+            state = connection.execute(
+                "SELECT * FROM companion_state WHERE id = 1"
+            ).fetchone()
+            if state is None:
+                raise RuntimeError("Companion state was not initialized.")
+            started_at = state["sprint_started_at"]
+            if started_at is not None:
+                started = float(started_at)
+                connection.execute(
+                    """
+                    INSERT INTO focus_sprints
+                        (started_at, ended_at, duration_seconds, completed, goal)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        started,
+                        now,
+                        max(0.0, now - started),
+                        int(completed),
+                        str(state["current_goal"]),
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE companion_state
+                SET sprint_started_at = NULL, sprint_duration_seconds = NULL
+                WHERE id = 1
+                """
+            )
+
+    def familiarity_summary(self, today: date | None = None) -> dict[str, Any]:
+        """Derive familiarity from distinct active days and completed focus sprints."""
+        current_day = today or date.today()
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT day,
+                       SUM(CASE WHEN category != 'idle'
+                                THEN seconds ELSE 0 END) AS active_seconds,
+                       SUM(CASE WHEN category = 'focus_work'
+                                THEN seconds ELSE 0 END) AS focus_seconds
+                FROM daily_activity
+                GROUP BY day
+                ORDER BY day
+                """
+            ).fetchall()
+            sprint_row = connection.execute(
+                "SELECT COUNT(*) AS count FROM focus_sprints WHERE completed = 1"
+            ).fetchone()
+        active_days = {
+            date.fromisoformat(str(row["day"]))
+            for row in rows
+            if float(row["active_seconds"]) >= 600.0
+        }
+        focus_days = sorted(
+            date.fromisoformat(str(row["day"]))
+            for row in rows
+            if float(row["focus_seconds"]) >= 600.0
+        )
+        focus_streak = 0
+        check_day = current_day
+        while check_day in set(focus_days):
+            focus_streak += 1
+            check_day -= timedelta(days=1)
+        completed_sprints = int(sprint_row["count"]) if sprint_row else 0
+        if len(active_days) >= 10 and completed_sprints >= 5:
+            level = "trusted"
+        elif len(active_days) >= 3 or completed_sprints >= 2:
+            level = "acquainted"
+        else:
+            level = "new"
+        first_day = min(active_days) if active_days else None
+        days_known = (current_day - first_day).days + 1 if first_day else 0
+        return {
+            "familiarity_level": level,
+            "days_known": days_known,
+            "active_days": len(active_days),
+            "focus_streak": focus_streak,
+            "completed_focus_sprints": completed_sprints,
+        }
 
     def activity_time_summary(self, limit: int = 10) -> list[dict[str, Any]]:
         """Aggregate recorded duration by activity without exposing window titles."""

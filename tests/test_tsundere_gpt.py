@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -6,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from brain.dialogue import (
+    ACTIVITY_OBSERVATIONS,
     ACTIVITIES,
     MOODS,
     MOOD_CLOSERS,
@@ -13,7 +15,12 @@ from brain.dialogue import (
     compose_candidates,
 )
 from brain.engine import BrainEngine
-from brain.generate_dataset import SCENARIOS, iter_examples, write_dataset
+from brain.generate_dataset import (
+    SCENARIOS,
+    iter_examples,
+    iter_feature_examples,
+    write_dataset,
+)
 from brain.markov import TrigramScorer, build_ngram_model
 from brain.train import train
 from core.memory import PetMemory
@@ -46,6 +53,7 @@ class TsundereEngineTests(unittest.TestCase):
                 for response in candidates:
                     self.assertTrue(response[0].isupper())
                     self.assertIn(response[-1], ".!?")
+                    self.assertLessEqual(len(response), 125)
                     self.assertNotIn("working on working on", response.lower())
                     self.assertNotIn("playing playing", response.lower())
 
@@ -68,6 +76,136 @@ class TsundereEngineTests(unittest.TestCase):
         self.assertEqual(activities, set(ACTIVITIES))
         self.assertEqual(moods, set(MOODS))
         self.assertIn("“", examples[0]["response"])
+        self.assertTrue(
+            all(
+                len(example["response"]) <= 125
+                and len(
+                    re.split(r"(?<=[.!?])\s+", example["response"].strip())
+                ) <= 2
+                for example in examples
+            )
+        )
+
+    def test_feature_corpus_and_context_dialogue_cover_focus_and_recap(self) -> None:
+        feature_examples = list(iter_feature_examples())
+        activities = {
+            example["context"].split("|", 1)[0].removeprefix("<ctx>")
+            for example in feature_examples
+        }
+        self.assertTrue(
+            {
+                "activity=focus_distraction",
+                "activity=focus_praise",
+                "activity=goal_complete",
+                "activity=break_reminder",
+                "activity=late_night_care",
+                "activity=daily_recap",
+                "activity=ai_chat",
+                "activity=youtube_video",
+                "activity=youtube_music",
+                "activity=spotify",
+                "activity=spotify_browsing",
+                "activity=pinterest",
+                "activity=social_media",
+                "activity=coding",
+                "activity=gaming",
+                "activity=idle_desktop",
+                "activity=stacked_notifications",
+                "activity=high_ram",
+            }.issubset(activities)
+        )
+        self.assertIn(
+            "rabbit hole",
+            " ".join(
+                example["response"].lower()
+                for example in feature_examples
+                if "activity=youtube_video|" in example["context"]
+            ),
+        )
+        for activity in (
+            "youtube_video",
+            "youtube_music",
+            "spotify",
+            "pinterest",
+            "social_media",
+            "coding",
+            "gaming",
+            "idle_desktop",
+            "stacked_notifications",
+            "high_ram",
+        ):
+            self.assertGreaterEqual(len(ACTIVITY_OBSERVATIONS[activity]), 5)
+        ai_chat_contexts = [
+            example["context"]
+            for example in feature_examples
+            if "activity=ai_chat|" in example["context"]
+        ]
+        for provider in ("ChatGPT", "Gemini", "Claude", "Groq", "DeepSeek", "Perplexity", "Copilot"):
+            self.assertTrue(any(f"app={provider}|" in context for context in ai_chat_contexts))
+        for example in feature_examples:
+            limit = 230 if "activity=daily_recap|" in example["context"] else 125
+            self.assertLessEqual(len(example["response"]), limit)
+
+        brain = BrainEngine(seed=2)
+        distraction = brain.focus_distraction_reaction(
+            {
+                "activity": "youtube_video",
+                "detail": "a video",
+                "app_source": "YouTube",
+                "process_name": "chrome.exe",
+            },
+            "finish the report",
+            600,
+        )
+        recap = brain.daily_recap_reaction(
+            {
+                "category_seconds": {
+                    "focus_work": 3600,
+                    "entertainment_browsing": 900,
+                    "gaming": 300,
+                },
+                "top_apps": [{"app": "VS Code"}],
+                "top_songs": [{"song": "Instant Crush - Daft Punk"}],
+            }
+        )
+        break_reminder = brain.break_reminder_reaction()
+        late_night = brain.late_night_care_reaction(2, "coding")
+        stats = brain.stats_reaction(
+            {
+                "name": "Pixel",
+                "level": 1,
+                "hunger": 20,
+                "energy": 80,
+                "happiness": 80,
+                "friendship_xp": 0,
+            },
+            {
+                "days_known": 5,
+                "focus_streak": 3,
+                "familiarity_level": "acquainted",
+            },
+        )
+        chill = brain.chill_activity_reaction(
+            {
+                "activity": "youtube_video",
+                "detail": "a relaxing video",
+                "app_source": "YouTube",
+                "process_name": "chrome.exe",
+            }
+        )
+
+        self.assertIn("finish the report", distraction["message"])
+        self.assertIn("10 minutes", distraction["message"])
+        self.assertIn("60 minutes", recap["message"])
+        self.assertIn("20 minutes", recap["message"])
+        self.assertIn("VS Code", recap["message"])
+        self.assertIn("Instant Crush", recap["message"])
+        self.assertIn("90 minutes", break_reminder["message"])
+        self.assertIn("2:00 AM", late_night["message"])
+        self.assertIn("Known 5 days | 3-day focus streak | Acquainted", stats["message"])
+        self.assertIsNotNone(chill)
+        self.assertNotIn("dummy", chill["message"].casefold())
+        self.assertNotIn("warn", chill["message"].casefold())
 
     def test_train_builds_a_small_json_trigram_model(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

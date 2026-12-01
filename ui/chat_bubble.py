@@ -7,13 +7,14 @@ from PyQt6.QtCore import (
     QEvent,
     QEasingCurve,
     QPoint,
+    QRect,
     QPropertyAnimation,
     Qt,
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QGuiApplication, QPainter, QPolygon
-from PyQt6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPolygon
+from PyQt6.QtWidgets import QLabel, QLineEdit, QWidget
 
 
 class PixelPanel(QWidget):
@@ -65,6 +66,9 @@ class ChatBubble(QWidget):
     """Small always-on-top chat panel anchored near the desktop pet."""
 
     message_submitted = pyqtSignal(str)
+    goal_submitted = pyqtSignal(str)
+    CHAT_PLACEHOLDER = "Say something..."
+    GOAL_PLACEHOLDER = "Set your goal & press Enter..."
 
     def __init__(self, parent: QWidget | None = None) -> None:
         flags = (
@@ -75,17 +79,21 @@ class ChatBubble(QWidget):
         super().__init__(parent, flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setFixedSize(300, 144)
+        self.setFixedWidth(300)
+        self.resize(300, 144)
         self._full_text = ""
         self._visible_characters = 0
         self._auto_hide_remaining = 6000
         self._chat_mode = False
+        self._goal_entry_mode = False
 
         self.panel = PixelPanel(self)
         self.panel.setGeometry(0, 0, self.width(), self.height())
         self.message_label = QLabel(self.panel)
         self.message_label.setWordWrap(True)
         self.message_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self._message_font = QFont("Consolas", 12, QFont.Weight.Bold)
+        self.message_label.setFont(self._message_font)
         self.message_label.setStyleSheet(
             "color: #26334a; background: transparent; "
             "font-family: Consolas, monospace; font-size: 12px; font-weight: bold;"
@@ -94,7 +102,7 @@ class ChatBubble(QWidget):
 
         self.input = QLineEdit(self.panel)
         self.input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
-        self.input.setPlaceholderText("Say something...")
+        self.input.setPlaceholderText(self.CHAT_PLACEHOLDER)
         self.input.setMaxLength(300)
         self.input.setStyleSheet(
             "QLineEdit { color: #26334a; background: #fffdf3; border: 2px solid #6d7487; "
@@ -124,6 +132,7 @@ class ChatBubble(QWidget):
 
     def show_message(self, message: str, immediate: bool = False) -> None:
         """Show a message, optionally skipping typing, then dismiss after idle."""
+        self._reset_goal_entry()
         self._chat_mode = False
         self._typewriter.stop()
         self._full_text = message
@@ -133,6 +142,7 @@ class ChatBubble(QWidget):
         self._fade_out.stop()
         self.setWindowOpacity(1.0)
         self.message_label.clear()
+        self._resize_for_text(message)
         if immediate:
             self.input.clearFocus()
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -149,6 +159,7 @@ class ChatBubble(QWidget):
 
     def show_for_chat(self) -> None:
         """Open an interactive chat panel without scheduling an idle dismissal."""
+        self._reset_goal_entry()
         self._chat_mode = True
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
         self._auto_hide.stop()
@@ -158,6 +169,27 @@ class ChatBubble(QWidget):
         self._full_text = ""
         self._visible_characters = 0
         self.message_label.setText("I'm listening, human!")
+        self._resize_for_text(self.message_label.text())
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def begin_goal_entry(self, initial_text: str = "") -> None:
+        """Reuse the chat input for a compact, single-line goal prompt."""
+        self._goal_entry_mode = True
+        self._chat_mode = True
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, False)
+        self._auto_hide.stop()
+        self._fade_out.stop()
+        self._typewriter.stop()
+        self.setWindowOpacity(1.0)
+        self._full_text = ""
+        self._visible_characters = 0
+        self.message_label.setText("Enter one short goal. Submit blank to mark it done.")
+        self._resize_for_text(self.message_label.text())
+        self.input.setText(initial_text)
+        self.input.setPlaceholderText(self.GOAL_PLACEHOLDER)
         self.show()
         self.raise_()
         self.activateWindow()
@@ -165,7 +197,9 @@ class ChatBubble(QWidget):
 
     def hide_immediately(self) -> None:
         """Hide on explicit dismissal and cancel all pending animation."""
+        self._reset_goal_entry()
         self._chat_mode = False
+        self.input.clear()
         self._typewriter.stop()
         self._auto_hide.stop()
         self._fade_out.stop()
@@ -223,7 +257,10 @@ class ChatBubble(QWidget):
 
     def eventFilter(self, watched: object, event: QEvent) -> bool:
         if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
-            self.hide_immediately()
+            if self._goal_entry_mode:
+                self.show_for_chat()
+            else:
+                self.hide_immediately()
             return True
         if watched is self.input:
             if event.type() in (QEvent.Type.FocusIn, QEvent.Type.MouseButtonPress):
@@ -234,11 +271,64 @@ class ChatBubble(QWidget):
 
     def _submit(self) -> None:
         message = self.input.text().strip()
-        if not message:
+        goal_entry = self._goal_entry_mode
+        if not message and not goal_entry:
             return
         self.input.clear()
         self.input.clearFocus()
-        self.message_submitted.emit(message)
+        if goal_entry:
+            self._reset_goal_entry()
+            self._chat_mode = False
+            self.message_label.setText("I'm listening, human!")
+            self.goal_submitted.emit(message)
+        else:
+            self.message_submitted.emit(message)
+        self._resume_auto_hide()
+
+    def _reset_goal_entry(self) -> None:
+        if self._goal_entry_mode:
+            self.input.clear()
+        self._goal_entry_mode = False
+        self.input.setPlaceholderText(self.CHAT_PLACEHOLDER)
+
+    def _resize_for_text(self, text: str, maximum_height: int | None = None) -> None:
+        text_top = 20 if self.panel.pointer_side == "top" else 10
+        width = max(40, self.width() - 30)
+        font = QFont(self._message_font)
+        max_text_height = (
+            max(24, maximum_height - text_top - 58)
+            if maximum_height is not None
+            else None
+        )
+        while True:
+            metrics = QFontMetrics(font)
+            text_rect = metrics.boundingRect(
+                QRect(0, 0, width, max(1000, maximum_height or 1000)),
+                Qt.TextFlag.TextWordWrap,
+                text or " ",
+            )
+            text_height = max(metrics.lineSpacing(), text_rect.height()) + 4
+            if (
+                max_text_height is None
+                or text_height <= max_text_height
+                or font.pointSize() <= 8
+            ):
+                break
+            font.setPointSize(font.pointSize() - 1)
+
+        self.message_label.setFont(font)
+        input_y = text_top + text_height + 6
+        desired_height = input_y + self.input.height() + 16
+        if maximum_height is not None:
+            desired_height = min(desired_height, maximum_height)
+        self.setFixedHeight(max(100, desired_height))
+        self.panel.setGeometry(self.rect())
+        self.message_label.setGeometry(14, text_top, width, text_height)
+        self.input.setGeometry(12, input_y, max(40, self.width() - 24), 28)
+
+    def resizeEvent(self, event: object) -> None:
+        self.panel.setGeometry(self.rect())
+        super().resizeEvent(event)
 
     def position_near(self, global_position: QPoint) -> None:
         """Flip beside the pet when needed and clamp the panel to its screen."""
@@ -258,6 +348,10 @@ class ChatBubble(QWidget):
             screen = QGuiApplication.primaryScreen()
         available = screen.availableGeometry() if screen is not None else pet_rect
 
+        self._resize_for_text(
+            self._full_text or self.message_label.text(),
+            maximum_height=available.height(),
+        )
         x = pet_rect.center().x() - self.width() // 2
         gap = 8
         above_y = pet_rect.top() - self.height() - gap
@@ -266,29 +360,41 @@ class ChatBubble(QWidget):
         below_fits = below_y + self.height() - 1 <= available.bottom()
 
         if above_fits:
-            y = above_y
             self.panel.pointer_side = "bottom"
         elif below_fits:
-            y = below_y
             self.panel.pointer_side = "top"
         else:
             space_above = pet_rect.top() - available.top()
             space_below = available.bottom() - pet_rect.bottom()
-            if space_below > space_above:
-                y = below_y
-                self.panel.pointer_side = "top"
-            else:
-                y = above_y
-                self.panel.pointer_side = "bottom"
+            self.panel.pointer_side = "top" if space_below > space_above else "bottom"
 
+        self._resize_for_text(
+            self._full_text or self.message_label.text(),
+            maximum_height=available.height(),
+        )
+        above_y = pet_rect.top() - self.height() - gap
+        below_y = pet_rect.bottom() + 1 + gap
+        above_fits = above_y >= available.top()
+        below_fits = below_y + self.height() - 1 <= available.bottom()
+        if self.panel.pointer_side == "bottom" and not above_fits and below_fits:
+            self.panel.pointer_side = "top"
+            self._resize_for_text(
+                self._full_text or self.message_label.text(),
+                maximum_height=available.height(),
+            )
+            below_y = pet_rect.bottom() + 1 + gap
+        elif self.panel.pointer_side == "top" and not below_fits and above_fits:
+            self.panel.pointer_side = "bottom"
+            self._resize_for_text(
+                self._full_text or self.message_label.text(),
+                maximum_height=available.height(),
+            )
+            above_y = pet_rect.top() - self.height() - gap
+        y = above_y if self.panel.pointer_side == "bottom" else below_y
         max_x = max(available.left(), available.right() - self.width() + 1)
         max_y = max(available.top(), available.bottom() - self.height() + 1)
         self.move(
             min(max(x, available.left()), max_x),
             min(max(y, available.top()), max_y),
         )
-        if self.panel.pointer_side == "top":
-            self.message_label.setGeometry(14, 20, 270, 62)
-        else:
-            self.message_label.setGeometry(14, 10, 270, 72)
         self.panel.update()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from itertools import count
 from pathlib import Path
@@ -13,9 +14,42 @@ ROOT = Path(__file__).resolve().parent
 if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT.parent))
 
-from brain.dialogue import ACTIVITIES, MOODS, compose_candidates
+from brain.dialogue import (
+    ACTIVITY_OBSERVATIONS,
+    AI_CHAT_DIALOGUE,
+    ACTIVITIES,
+    FOCUS_PRAISE,
+    GOAL_COMPLETE_DIALOGUE,
+    MOODS,
+    SPECIAL_DIALOGUE,
+    compose_candidates,
+)
 
 DEFAULT_OUTPUT = ROOT / "tsundere_corpus.jsonl"
+
+
+def _limit_training_line(
+    text: str,
+    max_characters: int = 125,
+    max_sentences: int = 2,
+) -> str:
+    normalized = " ".join(text.split())
+    sentences = re.split(r"(?<=[.!?])\s+", normalized)
+    selected: list[str] = []
+    for sentence in sentences:
+        candidate = " ".join((*selected, sentence))
+        if len(candidate) <= max_characters and len(selected) < max_sentences:
+            selected.append(sentence)
+            continue
+        if not selected:
+            clipped = sentence[: max_characters - 1]
+            boundary = clipped.rfind(" ")
+            if boundary > 0:
+                clipped = clipped[:boundary]
+            selected.append(clipped.rstrip(" ,;:-") + ".")
+        break
+    return " ".join(selected)
+
 
 SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
     "youtube_music": tuple(
@@ -66,6 +100,46 @@ SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
             ("Instagram", "an art feed"),
             ("Discord", "a study server"),
             ("TikTok", "a short video feed"),
+        )
+    ),
+    "ai_chat": tuple(
+        {"title": title, "app": app}
+        for app in ("ChatGPT", "Gemini", "Claude", "Groq", "DeepSeek", "Perplexity", "Copilot")
+        for title in (
+            "a debugging question",
+            "the project architecture",
+            "a tricky concept",
+            "a writing draft",
+        )
+    ),
+    "github_work": tuple(
+        {"title": title, "app": "GitHub"}
+        for title in (
+            "open pull requests",
+            "the project issue list",
+            "a feature branch",
+            "release notes",
+            "a code review",
+        )
+    ),
+    "study_work": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("Google Docs", "the project outline"),
+            ("Microsoft Word", "the research draft"),
+            ("Obsidian", "class notes"),
+            ("Wikipedia", "the history article"),
+            ("Coursera", "the course lesson"),
+        )
+    ),
+    "creative_work": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("Figma", "the landing page mockup"),
+            ("Canva", "the presentation cover"),
+            ("Photoshop", "the poster design"),
+            ("Blender", "the low-poly scene"),
+            ("CapCut", "the short video edit"),
         )
     ),
     "coding": tuple(
@@ -124,21 +198,23 @@ def iter_examples(example_count: int = 20_000) -> Iterator[dict[str, str]]:
     minimum = len(ACTIVITIES) * len(MOODS)
     if example_count < minimum:
         raise ValueError(f"example_count must be at least {minimum}.")
-    maximum = minimum * 75 * min(len(entities) for entities in SCENARIOS.values())
+    pattern_count = 75
+    maximum = minimum * pattern_count * min(len(entities) for entities in SCENARIOS.values())
     if example_count > maximum:
         raise ValueError(f"At most {maximum:,} unique response patterns are defined.")
 
-    cycle_length = minimum * 75
+    cycle_length = minimum * pattern_count
     for index in count():
         if index >= example_count:
             return
         activity = ACTIVITIES[index % len(ACTIVITIES)]
         mood_index = (index // len(ACTIVITIES)) % len(MOODS)
         mood = MOODS[mood_index]
-        pattern_index = (index // minimum) % 75
+        pattern_index = (index // minimum) % pattern_count
         entity_index = (index // cycle_length) % len(SCENARIOS[activity])
         values = SCENARIOS[activity][entity_index]
-        response = compose_candidates(activity, values, mood)[pattern_index]
+        candidates = compose_candidates(activity, values, mood)
+        response = candidates[pattern_index % len(candidates)]
         context = (
             f"<ctx>activity={activity}|title={values.get('title', '')}|"
             f"artist={values.get('artist', '')}|app={values.get('app', '')}|"
@@ -152,6 +228,132 @@ def iter_examples(example_count: int = 20_000) -> Iterator[dict[str, str]]:
         }
 
 
+def iter_feature_examples() -> Iterator[dict[str, str]]:
+    """Yield original training examples for focus, care, and rich activity dialogue."""
+    scenarios = {
+        "low_battery": {"battery": 14},
+        "tab_hoarder": {"tab_count": 24, "browser_memory_gb": "3.1"},
+        "focus_distraction": {
+            "distraction": "Pinterest",
+            "goal": "finish the project report",
+            "remaining": "18 minutes",
+        },
+        "break_reminder": {"minutes": 95},
+        "late_night_care": {"hour": 2, "activity": "a music playlist"},
+        "daily_recap": {
+            "work_minutes": 125,
+            "distraction_minutes": 38,
+            "top_activity": "coding in VS Code",
+            "song_line": "Your most-played song was “Instant Crush” by Daft Punk.",
+        },
+    }
+    for kind, templates in SPECIAL_DIALOGUE.items():
+        values = scenarios[kind]
+        for index, template in enumerate(templates):
+            mood = MOODS[index % len(MOODS)]
+            response = _limit_training_line(
+                template.format(**values),
+                max_characters=230 if kind == "daily_recap" else 125,
+                max_sentences=3 if kind == "daily_recap" else 2,
+            )
+            context = (
+                f"<ctx>activity={kind}|mood={mood}|"
+                f"goal={values.get('goal', '')}|mode={'work' if kind != 'late_night_care' else 'chill'}"
+                "</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind in (
+        "youtube_video",
+        "youtube_music",
+        "spotify",
+        "spotify_browsing",
+        "pinterest",
+        "social_media",
+        "coding",
+        "github_work",
+        "study_work",
+        "creative_work",
+        "gaming",
+        "idle_desktop",
+        "stacked_notifications",
+        "high_ram",
+    ):
+        values = SCENARIOS[kind][0] if kind in SCENARIOS else {
+            "title": "a paused playlist",
+            "app": "Spotify",
+        }
+        rendered_values = {
+            "title": values.get("title", "the current activity"),
+            "artist": values.get("artist", "an artist"),
+            "app": values.get("app", "the foreground app"),
+            "ram_gb": values.get("ram_gb", "8.0"),
+            "unread_count": values.get("unread_count", 8),
+        }
+        for index, template in enumerate(ACTIVITY_OBSERVATIONS[kind]):
+            response = _limit_training_line(template.format(**rendered_values))
+            context = (
+                f"<ctx>activity={kind}|app={rendered_values['app']}|"
+                f"title={rendered_values['title']}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for app in ("ChatGPT", "Gemini", "Claude", "Groq", "DeepSeek", "Perplexity", "Copilot"):
+        for index, template in enumerate(AI_CHAT_DIALOGUE):
+            values = {
+                "app": app,
+                "title": (
+                    "a debugging question",
+                    "the project architecture",
+                    "a tricky concept",
+                    "a writing draft",
+                )[index % 4],
+            }
+            response = _limit_training_line(template.format(**values))
+            context = (
+                f"<ctx>activity=ai_chat|app={app}|title={values['title']}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for familiarity, templates in FOCUS_PRAISE.items():
+        for index, template in enumerate(templates):
+            values = {"goal": "finish the project report"}
+            response = _limit_training_line(template.format(**values))
+            context = (
+                f"<ctx>activity=focus_praise|mood={MOODS[index % len(MOODS)]}|"
+                f"familiarity={familiarity}|goal={values['goal']}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for familiarity, templates in GOAL_COMPLETE_DIALOGUE.items():
+        for index, template in enumerate(templates):
+            values = {"goal": "finish the project report"}
+            response = _limit_training_line(template.format(**values))
+            context = (
+                f"<ctx>activity=goal_complete|mood={MOODS[index % len(MOODS)]}|"
+                f"familiarity={familiarity}|goal={values['goal']}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+
+
 def write_dataset(
     output_path: str | Path = DEFAULT_OUTPUT,
     example_count: int = 20_000,
@@ -163,9 +365,13 @@ def write_dataset(
         for example in iter_examples(example_count):
             output.write(json.dumps(example, ensure_ascii=False) + "\n")
             written += 1
-    if written != example_count:
+        for example in iter_feature_examples():
+            output.write(json.dumps(example, ensure_ascii=False) + "\n")
+            written += 1
+    expected_count = example_count + sum(1 for _ in iter_feature_examples())
+    if written != expected_count:
         raise RuntimeError(
-            f"Only generated {written} of {example_count} requested examples."
+            f"Only generated {written} of {expected_count} expected examples."
         )
     return written
 

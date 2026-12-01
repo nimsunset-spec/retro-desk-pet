@@ -6,14 +6,21 @@ import json
 import math
 import random
 import re
+import time
 from collections import deque
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
 from brain.dialogue import (
     ACTIVITY_OBSERVATIONS,
-    MOOD_CLOSERS,
+    ACTIVITY_FOLLOW_UPS,
+    AI_CHAT_DIALOGUE,
+    FOCUS_PRAISE,
+    GOAL_COMPLETE_DIALOGUE,
     MOOD_OPENERS,
+    SHORT_MOOD_OPENERS,
+    SPECIAL_DIALOGUE,
+    compose_candidate_parts,
 )
 from brain.markov import (
     TrigramScorer,
@@ -72,6 +79,25 @@ def _word_boundary_limit(text: str, limit: int = 45) -> str:
     return normalized[:boundary].rstrip(" -|") if boundary > 0 else normalized
 
 
+def _limit_dialogue(text: str, limit: int = 125, max_sentences: int = 2) -> str:
+    normalized = " ".join(text.split())
+    sentences = re.split(r"(?<=[.!?])\s+", normalized)
+    selected: list[str] = []
+    for sentence in sentences:
+        candidate = " ".join((*selected, sentence))
+        if len(candidate) <= limit and len(selected) < max_sentences:
+            selected.append(sentence)
+            continue
+        if not selected:
+            clipped = sentence[: limit - 1]
+            boundary = clipped.rfind(" ")
+            if boundary > 0:
+                clipped = clipped[:boundary]
+            selected.append(clipped.rstrip(" ,;:-") + "…")
+        break
+    return " ".join(selected)
+
+
 class BrainEngine:
     """Use a tiny local trigram scorer to select from safe response templates."""
 
@@ -92,6 +118,11 @@ class BrainEngine:
         self.intents = list(self.dataset["intents"])
         self._random = random.Random(seed)
         self._response_history: dict[str, deque[str]] = {}
+        self.last_mentioned_title = ""
+        self.current_activity_duration_seconds = 0.0
+        self._current_activity_signature: tuple[str, str, str, str] | None = None
+        self._current_activity_started_at = 0.0
+        self._last_mentioned_activity_signature: tuple[str, str, str, str] | None = None
         self._backend_error: str | None = None
         model_path = resource_path("brain", "ngram_model.json")
         model = load_ngram_model(model_path)
@@ -164,35 +195,15 @@ class BrainEngine:
     ) -> tuple[str, str, str]:
         activity = activity if activity in ACTIVITY_OBSERVATIONS else "user_chat"
         mood = mood if mood in MOOD_OPENERS else "bored"
-        available_openers = [
-            phrase
-            for phrase in MOOD_OPENERS[mood]
-            if phrase not in (recent_openers or ())
-        ] or list(MOOD_OPENERS[mood])
-        available_closers = [
-            phrase
-            for phrase in MOOD_CLOSERS[mood]
-            if phrase not in (recent_closers or ())
-        ] or list(MOOD_CLOSERS[mood])
-        observations = ACTIVITY_OBSERVATIONS[activity]
-        candidates: set[tuple[str, str, str]] = set()
-        for _ in range(32):
-            observation = self._random.choice(observations).format(
-                title=values.get("title") or "the current activity",
-                artist=values.get("artist") or "an artist",
-                app=values.get("app") or "the foreground app",
-                ram_gb=values.get("ram_gb") or "an unknown amount",
-                unread_count=values.get("unread_count", 0),
-            )
-            candidates.add(
-                (
-                    self._random.choice(available_openers),
-                    observation,
-                    self._random.choice(available_closers),
-                )
-            )
+        candidates = compose_candidate_parts(
+            activity,
+            values,
+            mood,
+            excluded_openers=recent_openers or (),
+            excluded_closers=recent_closers or (),
+        )
         lines_by_text = {
-            f"{opener} {observation} {closer}": (opener, closer)
+            f"{opener} {observation}".strip(): (opener, closer)
             for opener, observation, closer in candidates
         }
         novel = [
@@ -264,6 +275,9 @@ class BrainEngine:
             "claude": "Claude",
             "gemini": "Gemini",
             "copilot": "Copilot",
+            "deepseek": "DeepSeek",
+            "deepseak": "DeepSeek",
+            "groq": "Groq",
             "perplexity": "Perplexity",
         }
         if activity == "social_media" and source in social_apps:
@@ -300,21 +314,61 @@ class BrainEngine:
                 or any(name in media_source for name in ("chrome", "edge", "firefox", "brave"))
             )
         )
-        detail = str(
-            (values.get("media_title") if media_matches_foreground else "")
-            or values.get("detail")
-            or values.get("active_filename")
-            or values.get("active_window_title")
-            or ""
+        candidates = [
+            str((values.get("media_title") if media_matches_foreground else "") or ""),
+            str(values.get("detail") or ""),
+            str(values.get("active_filename") or ""),
+            str(values.get("active_window_title") or ""),
+        ]
+        generic_browser_titles = {"zen browser feed", "browser feed", "zen browser"}
+        detail = next(
+            (
+                candidate
+                for candidate in candidates
+                if candidate.strip()
+                and " ".join(candidate.casefold().split()) not in generic_browser_titles
+            ),
+            "",
         )
         for suffix in (
             "Google Chrome",
             "Microsoft Edge",
             "Mozilla Firefox",
+            "Zen Browser",
             "Visual Studio Code",
             "YouTube",
             "Spotify",
             "Pinterest",
+            "ChatGPT",
+            "Claude",
+            "Gemini",
+            "Copilot",
+            "DeepSeek",
+            "Groq",
+            "Perplexity",
+            "GitHub",
+            "GitLab",
+            "Google Docs",
+            "Microsoft Word",
+            "Google Sheets",
+            "Microsoft Excel",
+            "PowerPoint",
+            "Google Slides",
+            "Notion",
+            "Obsidian",
+            "Acrobat",
+            "SumatraPDF",
+            "Wikipedia",
+            "Coursera",
+            "Canvas",
+            "Khan Academy",
+            "Figma",
+            "Canva",
+            "Photoshop",
+            "Illustrator",
+            "Blender",
+            "Premiere",
+            "CapCut",
         ):
             delimiter = f" - {suffix}"
             if delimiter.casefold() in detail.casefold():
@@ -322,7 +376,81 @@ class BrainEngine:
         if " in " in detail and values.get("activity") == "coding":
             filename, project = detail.split(" in ", 1)
             detail = f"{filename} in {project}"
-        return _word_boundary_limit(detail, 45) or "the current activity"
+        if " ".join(detail.casefold().split()) in generic_browser_titles:
+            detail = ""
+        fallback = (
+            "the current tab"
+            if activity
+            in {
+                "browsing",
+                "web_search",
+                "github_work",
+                "study_work",
+                "creative_work",
+                "youtube_video",
+                "youtube_music",
+            }
+            else "the current activity"
+        )
+        return _word_boundary_limit(detail, 45) or fallback
+
+    def _track_activity_context(
+        self,
+        activity: str,
+        values: dict[str, Any],
+    ) -> tuple[str, bool, float]:
+        title = self._safe_detail(values)
+        artist = str(values.get("media_artist") or "").strip()
+        app = self._display_app(values)
+        signature = (
+            activity.casefold(),
+            title.casefold(),
+            artist.casefold(),
+            app.casefold(),
+        )
+        now = time.monotonic()
+        if signature != self._current_activity_signature:
+            self._current_activity_signature = signature
+            self._current_activity_started_at = now
+            self.current_activity_duration_seconds = 0.0
+            self._last_mentioned_activity_signature = None
+        else:
+            self.current_activity_duration_seconds = max(
+                0.0,
+                now - self._current_activity_started_at,
+            )
+        is_media = activity in {"youtube_video", "youtube_music", "spotify"}
+        already_mentioned = (
+            is_media
+            and bool(self.last_mentioned_title)
+            and self._last_mentioned_activity_signature == signature
+            and self.last_mentioned_title.casefold() == title.casefold()
+        )
+        return title, already_mentioned, self.current_activity_duration_seconds
+
+    def _mark_title_mentioned(self, title: str) -> None:
+        self.last_mentioned_title = title
+        self._last_mentioned_activity_signature = self._current_activity_signature
+
+    def _media_follow_up(
+        self,
+        activity: str,
+        duration_seconds: float,
+        mood: str,
+    ) -> dict[str, str]:
+        templates = ACTIVITY_FOLLOW_UPS[activity]
+        minutes = max(1, int(duration_seconds // 60))
+        line = self._choose_response(
+            f"activity-follow-up:{activity}",
+            [template.format(minutes=minutes) for template in templates],
+        )
+        return {
+            "sprite": MOOD_SPRITES[mood],
+            "mood": mood,
+            "message": _limit_dialogue(line),
+            "opener": "",
+            "closer": "",
+        }
 
     def context_reaction(
         self,
@@ -333,7 +461,11 @@ class BrainEngine:
         values = snapshot if isinstance(snapshot, dict) else snapshot.as_dict()
         activity = str(values.get("activity", "other"))
         if activity == "other":
+            self._track_activity_context(activity, values)
             return None
+        if activity == "ai_chat":
+            self._track_activity_context(activity, values)
+            return self.ai_chat_reaction(values)
 
         unread = int(values.get("unread_notification_count", 0) or 0)
         ram_percent = float(values.get("ram_percent", 0.0) or 0.0)
@@ -358,15 +490,24 @@ class BrainEngine:
             "pinterest",
             "social_media",
             "coding",
+            "github_work",
+            "study_work",
+            "creative_work",
             "gaming",
             "idle_desktop",
             "high_ram",
             "stacked_notifications",
         }:
+            self._track_activity_context(activity, values)
             return None
 
         mood = self._mood(None, values)
-        detail = self._safe_detail(values)
+        detail, media_follow_up, duration_seconds = self._track_activity_context(
+            activity,
+            values,
+        )
+        if media_follow_up:
+            return self._media_follow_up(activity, duration_seconds, mood)
         backgrounds = values.get("background_processes") or values.get("top_processes") or ()
         leading_app = ""
         if backgrounds:
@@ -407,10 +548,12 @@ class BrainEngine:
             "youtube_video",
             "social_media",
         }:
-            message += (
-                f" This makes detour number {recent_sessions}; "
-                "I am absolutely not keeping score."
-            )
+            observation = message[len(opener):].strip()
+            opener = f"Noted: detour number {recent_sessions}."
+            message = f"{opener} {observation}"
+        message = _limit_dialogue(message)
+        if activity in {"youtube_video", "youtube_music", "spotify"}:
+            self._mark_title_mentioned(detail)
         return {
             "sprite": MOOD_SPRITES[mood],
             "mood": mood,
@@ -418,6 +561,228 @@ class BrainEngine:
             "opener": opener,
             "closer": closer,
         }
+
+    def ai_chat_reaction(
+        self,
+        snapshot: dict[str, Any] | ActivitySnapshot,
+    ) -> dict[str, str]:
+        """Tease the user about another AI while keeping the tone work-supportive."""
+        values = snapshot if isinstance(snapshot, dict) else snapshot.as_dict()
+        app = self._display_app(values)
+        detail = _word_boundary_limit(self._safe_detail(values), 30)
+        if detail.casefold() in {
+            "the current activity",
+            app.casefold(),
+            "chatgpt",
+            "claude",
+            "gemini",
+            "copilot",
+            "deepseek",
+            "groq",
+            "perplexity",
+        }:
+            detail = "that question"
+        responses = [
+            template.format(app=app, title=detail)
+            for template in AI_CHAT_DIALOGUE
+        ]
+        ranked = sorted(
+            responses,
+            key=lambda line: self._scorer.score(line) + self._random.random() * 0.025,
+            reverse=True,
+        )
+        message = _limit_dialogue(self._choose_response("ai_chat", ranked[:12]))
+        mood = self._random.choice(("annoyed", "flustered", "smug"))
+        return {
+            "sprite": MOOD_SPRITES[mood],
+            "mood": mood,
+            "message": message,
+        }
+
+    @staticmethod
+    def _short_goal(goal: str) -> str:
+        return _word_boundary_limit(goal, 120) or "your current goal"
+
+    def mode_reaction(self, mode: str, goal: str = "") -> dict[str, str]:
+        """Return a short, non-gamey response to a work/chill mode change."""
+        if mode == "work":
+            message = (
+                "Work Mode, then. I will keep you on task, not because I am invested."
+                if goal
+                else "Fine, Work Mode. Let us get one useful thing done; I will be supervising."
+            )
+            mood = "smug"
+        elif mode == "chill":
+            message = "Chill Mode it is. Go enjoy your time; I was not planning to scold you."
+            mood = "bored"
+        else:
+            raise ValueError(f"Unknown companion mode: {mode}")
+        return {
+            "sprite": MOOD_SPRITES[mood],
+            "mood": mood,
+            "message": _limit_dialogue(message),
+        }
+
+    def focus_distraction_reaction(
+        self,
+        snapshot: dict[str, Any] | ActivitySnapshot,
+        goal: str,
+        remaining_seconds: int | None,
+    ) -> dict[str, str]:
+        """Call out an entertainment activity during a timed work sprint."""
+        values = snapshot if isinstance(snapshot, dict) else snapshot.as_dict()
+        raw_activity = str(values.get("activity", "the distraction"))
+        activity = raw_activity.replace("_", " ")
+        app = self._display_app(values)
+        detail = self._safe_detail(values)
+        _, already_mentioned, _ = self._track_activity_context(raw_activity, values)
+        distraction = (
+            app
+            if already_mentioned
+            or detail.casefold() in {"the current activity", app.casefold()}
+            else f"{app} ({detail})"
+        )
+        remaining = (
+            f"{max(1, math.ceil(remaining_seconds / 60))} minutes"
+            if remaining_seconds is not None
+            else "the rest of your focus block"
+        )
+        line = self._random.choice(SPECIAL_DIALOGUE["focus_distraction"])
+        message = line.format(
+            distraction=distraction or activity,
+            goal=self._short_goal(goal),
+            remaining=remaining,
+        )
+        message = _limit_dialogue(message)
+        if not already_mentioned and raw_activity in {
+            "youtube_video",
+            "youtube_music",
+            "spotify",
+        }:
+            self._mark_title_mentioned(detail)
+        return {"sprite": "sassy", "mood": "annoyed", "message": message}
+
+    def chill_activity_reaction(
+        self,
+        snapshot: dict[str, Any] | ActivitySnapshot,
+    ) -> dict[str, str] | None:
+        """React to entertainment without reprimanding the user in Chill Mode."""
+        values = snapshot if isinstance(snapshot, dict) else snapshot.as_dict()
+        activity = str(values.get("activity", ""))
+        if activity == "gaming":
+            activity_key = "gaming"
+        elif activity in {
+            "youtube_music",
+            "youtube_video",
+            "spotify",
+            "spotify_browsing",
+            "pinterest",
+            "social_media",
+        }:
+            activity_key = (
+                "spotify_browsing"
+                if activity == "spotify"
+                and str(values.get("media_state", "")).casefold() == "paused"
+                and not values.get("media_title")
+                else ACTIVITY_ALIASES.get(activity, activity)
+            )
+            if activity_key not in ACTIVITY_OBSERVATIONS:
+                activity_key = activity
+        else:
+            self._track_activity_context(activity, values)
+            return None
+        if activity_key not in ACTIVITY_OBSERVATIONS:
+            activity_key = activity
+        detail, media_follow_up, duration_seconds = self._track_activity_context(
+            activity_key,
+            values,
+        )
+        if media_follow_up:
+            return self._media_follow_up(activity_key, duration_seconds, "bored")
+        observation = self._random.choice(ACTIVITY_OBSERVATIONS[activity_key]).format(
+            title=_word_boundary_limit(detail, 34),
+            artist=_word_boundary_limit(str(values.get("media_artist") or "an artist"), 18),
+            app=_word_boundary_limit(self._display_app(values), 16),
+            ram_gb=f"{float(values.get('ram_used_gb', 0.0) or 0.0):.1f}",
+            unread_count=int(values.get("unread_notification_count", 0) or 0),
+        )
+        mood = "bored"
+        message = _limit_dialogue(observation)
+        if activity_key in {"youtube_video", "youtube_music", "spotify"}:
+            self._mark_title_mentioned(detail)
+        return {
+            "sprite": MOOD_SPRITES[mood],
+            "mood": mood,
+            "message": _limit_dialogue(message),
+        }
+
+    def focus_praise_reaction(
+        self,
+        goal: str,
+        familiarity_level: str = "new",
+        focus_streak: int = 0,
+        completed_goal: bool = False,
+    ) -> dict[str, str]:
+        """Recognize a finished sprint or goal using accumulated familiarity."""
+        level = (
+            familiarity_level
+            if familiarity_level in FOCUS_PRAISE
+            else "new"
+        )
+        if completed_goal:
+            line = self._random.choice(GOAL_COMPLETE_DIALOGUE[level])
+            mood = "flustered" if level == "new" else "smug"
+        else:
+            line = self._random.choice(FOCUS_PRAISE[level])
+            mood = "flustered" if level == "new" else "smug"
+        message = line.format(goal=_word_boundary_limit(goal, 40) or "your goal")
+        if focus_streak >= 3 and not completed_goal:
+            message = f"{message} A {focus_streak}-day streak, too."
+        message = _limit_dialogue(message)
+        return {"sprite": MOOD_SPRITES[mood], "mood": mood, "message": message}
+
+    def break_reminder_reaction(self, minutes: int = 90) -> dict[str, str]:
+        line = self._random.choice(SPECIAL_DIALOGUE["break_reminder"])
+        message = _limit_dialogue(line.format(minutes=max(90, int(minutes))))
+        return {"sprite": "sleepy", "mood": "sleepy", "message": message}
+
+    def late_night_care_reaction(self, hour: int, activity: str) -> dict[str, str]:
+        line = self._random.choice(SPECIAL_DIALOGUE["late_night_care"])
+        message = _limit_dialogue(
+            line.format(hour=max(0, min(3, int(hour))), activity=activity)
+        )
+        return {"sprite": "sleepy", "mood": "sleepy", "message": message}
+
+    def daily_recap_reaction(self, summary: dict[str, Any]) -> dict[str, str]:
+        seconds = summary.get("category_seconds", {})
+        work_minutes = round(float(seconds.get("focus_work", 0.0)) / 60)
+        distraction_minutes = round(
+            (
+                float(seconds.get("entertainment_browsing", 0.0))
+                + float(seconds.get("gaming", 0.0))
+            )
+            / 60
+        )
+        top_apps = summary.get("top_apps") or ()
+        top_activity = str(top_apps[0].get("app", "")) if top_apps else "a little bit of everything"
+        top_songs = summary.get("top_songs") or ()
+        song_line = (
+            f'Your top track was “{top_songs[0]["song"]}.”'
+            if top_songs
+            else "No one song dominated the soundtrack."
+        )
+        line = self._random.choice(SPECIAL_DIALOGUE["daily_recap"])
+        message = _limit_dialogue(
+            line.format(
+                work_minutes=work_minutes,
+                distraction_minutes=distraction_minutes,
+                top_activity=_word_boundary_limit(top_activity, 32),
+                song_line=_word_boundary_limit(song_line, 55),
+            ),
+            limit=230,
+            max_sentences=3,
+        )
+        return {"sprite": "sassy", "mood": "smug", "message": message}
 
     def _emotion_response(self, emotion: str) -> dict[str, str]:
         responses = self.dataset.get("emotion_responses", {}).get(emotion)
@@ -498,7 +863,7 @@ class BrainEngine:
         return {
             "sprite": "sassy",
             "mood": "annoyed",
-            "message": line.format(app=safe_name),
+            "message": _limit_dialogue(line.format(app=safe_name)),
         }
 
     def hardware_reaction(
@@ -506,10 +871,39 @@ class BrainEngine:
         event: str,
         telemetry: dict[str, Any] | None = None,
     ) -> dict[str, str] | None:
+        values = telemetry or {}
+        if event == "low_battery":
+            battery = self._telemetry_number(values, "battery_percent")
+            if battery is None:
+                return None
+            line = self._choose_response(
+                "hardware:low_battery",
+                SPECIAL_DIALOGUE["low_battery"],
+            )
+            return {
+                "sprite": "sassy",
+                "mood": "annoyed",
+                "message": _limit_dialogue(line.format(battery=f"{battery:.0f}")),
+            }
+        if event == "tab_hoarder":
+            tab_count = int(self._telemetry_number(values, "tab_count") or 0)
+            browser_memory_mb = self._telemetry_number(values, "browser_memory_mb") or 0.0
+            browser_memory_gb = f"{browser_memory_mb / 1024.0:.1f}"
+            lines = SPECIAL_DIALOGUE["tab_hoarder"]
+            candidates = lines[:1] + lines[2:] if tab_count >= 20 else lines[1:2]
+            line = self._choose_response("hardware:tab_hoarder", candidates)
+            message = line.format(
+                tab_count=tab_count,
+                browser_memory_gb=browser_memory_gb,
+            )
+            return {
+                "sprite": "sassy",
+                "mood": "annoyed",
+                "message": _limit_dialogue(message),
+            }
         reaction = self.dataset.get("hardware_reactions", {}).get(event)
         if reaction is None:
             return None
-        values = telemetry or {}
         value_key = {
             "high_cpu": "cpu_percent",
             "high_ram": "ram_percent",
@@ -528,7 +922,11 @@ class BrainEngine:
             )
             message += f" {metric} is at {value:.0f}{'°C' if event == 'hot_temperature' else '%' }."
         mood = "sleepy" if event == "hot_temperature" else "annoyed"
-        return {"sprite": MOOD_SPRITES[mood], "mood": mood, "message": message}
+        return {
+            "sprite": MOOD_SPRITES[mood],
+            "mood": mood,
+            "message": _limit_dialogue(message),
+        }
 
     def idle_daydream(self) -> dict[str, str]:
         reaction = self.hardware_reaction("idle_thought")
@@ -572,7 +970,11 @@ class BrainEngine:
             "message": message,
         }
 
-    def stats_reaction(self, stats: dict[str, Any]) -> dict[str, str]:
+    def stats_reaction(
+        self,
+        stats: dict[str, Any],
+        familiarity: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
         closer = self._choose_response(
             "stats",
             [
@@ -581,11 +983,18 @@ class BrainEngine:
                 "The numbers are fine. I checked twice, not because I care.",
             ],
         )
+        familiarity_line = (
+            f"Known {int(familiarity.get('days_known', 0))} days | "
+            f"{int(familiarity.get('focus_streak', 0))}-day focus streak | "
+            f"{str(familiarity.get('familiarity_level', 'new')).title()}\n"
+            if familiarity
+            else ""
+        )
         message = (
             f"{stats['name']}  LV {stats['level']}\n"
             f"Hunger {stats['hunger']:.0f}%  Energy {stats['energy']:.0f}%\n"
             f"Happiness {stats['happiness']:.0f}%  XP {stats['friendship_xp']}\n"
-            f"{closer}"
+            f"{familiarity_line}{closer}"
         )
         return {
             "sprite": MOOD_SPRITES["smug"],
@@ -690,7 +1099,7 @@ class BrainEngine:
                 "mood": self._mood(pet_stats, telemetry),
                 "emotion": emotion,
                 "sprite": emotional["sprite"],
-                "response": self._system_vitals_response(telemetry),
+                "response": _limit_dialogue(self._system_vitals_response(telemetry)),
                 "confidence": 1.0,
                 "backend": self.backend,
             }
@@ -709,7 +1118,7 @@ class BrainEngine:
                     "mood": reaction["mood"],
                     "emotion": reaction["mood"],
                     "sprite": reaction["sprite"],
-                    "response": reaction["message"],
+                    "response": _limit_dialogue(reaction["message"]),
                     "confidence": 1.0,
                     "backend": self.backend,
                 }
@@ -721,7 +1130,7 @@ class BrainEngine:
                 "mood": self._mood(pet_stats, telemetry),
                 "emotion": "curious",
                 "sprite": "idle",
-                "response": UNKNOWN_RESPONSE,
+                "response": _limit_dialogue(UNKNOWN_RESPONSE),
                 "confidence": confidence,
                 "backend": self.backend,
             }
@@ -740,14 +1149,11 @@ class BrainEngine:
             else []
         )
         available_openers = [
-            phrase for phrase in MOOD_OPENERS[mood] if phrase not in recent_openers
-        ] or list(MOOD_OPENERS[mood])
-        available_closers = [
-            phrase for phrase in MOOD_CLOSERS[mood] if phrase not in recent_closers
-        ] or list(MOOD_CLOSERS[mood])
+            phrase for phrase in SHORT_MOOD_OPENERS[mood] if phrase not in recent_openers
+        ] or list(SHORT_MOOD_OPENERS[mood])
         opener = self._random.choice(available_openers)
-        closer = self._random.choice(available_closers)
-        response = f"{opener} {emotional['line'].rstrip(' .!?')}! {closer}"
+        closer = ""
+        response = _limit_dialogue(f"{opener} {emotional['line']}")
         return {
             "intent": intent,
             "mood": mood,

@@ -26,6 +26,124 @@ class ContextualReactionTests(unittest.TestCase):
             "coding",
         )
 
+    def test_activity_snapshots_expose_companion_time_categories(self) -> None:
+        for activity, category in (
+            ("coding", "focus_work"),
+            ("ai_chat", "focus_work"),
+            ("github_work", "focus_work"),
+            ("study_work", "focus_work"),
+            ("creative_work", "focus_work"),
+            ("youtube_video", "entertainment_browsing"),
+            ("gaming", "gaming"),
+            ("idle_desktop", "idle"),
+        ):
+            with self.subTest(activity=activity):
+                snapshot = ActivitySnapshot(
+                    cpu_percent=1,
+                    ram_percent=1,
+                    battery_percent=None,
+                    battery_plugged_in=None,
+                    is_charging=None,
+                    cpu_temperature_c=None,
+                    system_temperature_c=None,
+                    hour=12,
+                    late_night=False,
+                    active_window_title="",
+                    app_source="",
+                    window_changed=False,
+                    activity=activity,
+                    last_activity=None,
+                    fullscreen=False,
+                    coding_detected=activity == "coding",
+                    sampled_at=1.0,
+                )
+                self.assertEqual(snapshot.broad_category, category)
+        for activity in ("github_work", "study_work", "creative_work"):
+            self.assertEqual(PetMemory._activity_category(activity), "focus_work")
+
+    def test_auto_mode_thresholds_and_manual_override(self) -> None:
+        telemetry = ActivitySnapshot(
+            cpu_percent=10,
+            ram_percent=40,
+            battery_percent=None,
+            battery_plugged_in=None,
+            is_charging=None,
+            cpu_temperature_c=None,
+            system_temperature_c=None,
+            hour=12,
+            late_night=False,
+            active_window_title="",
+            app_source="",
+            window_changed=False,
+            activity="coding",
+            last_activity=None,
+            fullscreen=False,
+            coding_detected=True,
+            sampled_at=1.0,
+        )
+
+        def make_app(
+            mode: str,
+            manual_override: bool,
+            category_telemetry: ActivitySnapshot,
+        ) -> PetApp:
+            app = PetApp.__new__(PetApp)
+            QObject.__init__(app)
+            app._mode = mode
+            app._mode_manual_override = manual_override
+            app._mode_candidate_since = 100.0 if mode == "chill" else None
+            app._chill_candidate_since = 100.0 if mode == "work" else None
+            app._work_activity_since = None
+            app._break_reminded = False
+            app._sprint_deadline = None
+            app._current_goal = ""
+            app._goal_completed = False
+            app.monitor = Mock(latest_snapshot=category_telemetry)
+            app.pet_window = Mock()
+            app.chat_bubble = Mock()
+            app.chat_bubble.isVisible.return_value = False
+            app.reaction_worker = Mock()
+            app.brain = Mock()
+            app._update_companion_status = Mock()
+            app._show_reaction = Mock()
+            app._coding_hint_shown = False
+            return app
+
+        hint_app = make_app("chill", False, telemetry)
+        hint_app._mode_candidate_since = None
+        PetApp._update_companion_logic(hint_app, telemetry, 10.0)
+        self.assertFalse(hint_app._show_reaction.called)
+
+        idle = replace(telemetry, activity="idle_desktop", coding_detected=False)
+        hint_app.monitor.latest_snapshot = idle
+        PetApp._update_companion_logic(hint_app, idle, 11.0)
+        self.assertIsNone(hint_app._mode_candidate_since)
+
+        hint_app.monitor.latest_snapshot = telemetry
+        PetApp._update_companion_logic(hint_app, telemetry, 12.0)
+        PetApp._update_companion_logic(hint_app, telemetry, 15.5)
+        hint_app._show_reaction.assert_called_once()
+        self.assertIn("Coding already?", hint_app._show_reaction.call_args.args[0]["message"])
+
+        work_app = make_app("chill", False, telemetry)
+        PetApp._update_companion_logic(work_app, telemetry, 279.0)
+        self.assertEqual(work_app._mode, "chill")
+        PetApp._update_companion_logic(work_app, telemetry, 280.0)
+        self.assertEqual(work_app._mode, "work")
+        work_app.reaction_worker.submit.assert_any_call(
+            "set_mode",
+            0,
+            ("work", False, None),
+        )
+
+        chill_app = make_app("work", False, idle)
+        PetApp._update_companion_logic(chill_app, idle, 700.0)
+        self.assertEqual(chill_app._mode, "chill")
+
+        manually_overridden = make_app("work", True, idle)
+        PetApp._update_companion_logic(manually_overridden, idle, 700.0)
+        self.assertEqual(manually_overridden._mode, "work")
+
     def test_snapshot_refresh_requests_never_sample_on_the_calling_thread(self) -> None:
         monitor = SystemMonitor()
         monitor._read_active_window = Mock(
@@ -37,6 +155,62 @@ class ContextualReactionTests(unittest.TestCase):
 
         self.assertEqual(first, second)
         monitor._read_active_window.assert_not_called()
+
+    def test_foreground_window_poll_publishes_idle_activity_before_callback(self) -> None:
+        class StopAfterWait:
+            stopped = False
+
+            def is_set(self) -> bool:
+                return self.stopped
+
+            def wait(self, _seconds: float) -> None:
+                self.stopped = True
+
+        monitor = SystemMonitor()
+        coding_state = SystemMonitor._make_window_state(
+            "main.py - Visual Studio Code",
+            1,
+            1,
+            "code.exe",
+            False,
+        )
+        idle_state = SystemMonitor._make_window_state(
+            "Program Manager",
+            2,
+            2,
+            "explorer.exe",
+            False,
+        )
+        monitor._active_window_state = coding_state
+        monitor._current_activity = "coding"
+        monitor._snapshot = replace(
+            monitor._empty_snapshot(),
+            activity="coding",
+            detail="main.py",
+            process_name="code.exe",
+            coding_detected=True,
+        )
+        monitor._last_activity_signature = monitor._snapshot.activity_signature
+        monitor._stop_event = StopAfterWait()  # type: ignore[assignment]
+        monitor._read_active_window = Mock(return_value=idle_state)
+        monitor._sample_telemetry = Mock(
+            return_value=replace(
+                monitor._empty_snapshot(),
+                activity="idle_desktop",
+                detail="Desktop",
+                process_name="explorer.exe",
+            )
+        )
+        window_snapshots: list[ActivitySnapshot] = []
+        monitor._window_callback = lambda _event: window_snapshots.append(
+            monitor.get_snapshot()
+        )
+
+        monitor._run()
+
+        self.assertEqual(len(window_snapshots), 1)
+        self.assertEqual(window_snapshots[0].activity, "idle_desktop")
+        self.assertFalse(window_snapshots[0].coding_detected)
 
     def test_window_change_callback_uses_cached_snapshot_only(self) -> None:
         app = PetApp.__new__(PetApp)
@@ -108,6 +282,58 @@ class ContextualReactionTests(unittest.TestCase):
             SystemMonitor._activity_for_window("unknown fullscreen application", True),
             "other",
         )
+
+    def test_activity_time_checkpoints_are_written_by_the_background_worker(self) -> None:
+        completed = threading.Event()
+        write_threads: list[int] = []
+        main_thread = threading.get_ident()
+
+        class FakeMemory:
+            def record_activity_time(
+                self,
+                _activity: str,
+                _detail: str,
+                _app: str,
+                _timestamp: float,
+            ) -> None:
+                write_threads.append(threading.get_ident())
+
+        telemetry = ActivitySnapshot(
+            cpu_percent=1,
+            ram_percent=1,
+            battery_percent=None,
+            battery_plugged_in=None,
+            is_charging=None,
+            cpu_temperature_c=None,
+            system_temperature_c=None,
+            hour=12,
+            late_night=False,
+            active_window_title="main.py",
+            app_source="VS Code",
+            window_changed=False,
+            activity="coding",
+            last_activity=None,
+            fullscreen=False,
+            coding_detected=True,
+            sampled_at=10.0,
+            detail="main.py",
+            process_name="code.exe",
+        )
+        worker = ReactionWorker(
+            Mock(),
+            FakeMemory(),  # type: ignore[arg-type]
+            lambda _token, _kind, _result: completed.set(),
+            self.fail,
+            lambda _token: True,
+        )
+        try:
+            worker.submit("track_activity", 0, telemetry)
+            self.assertTrue(completed.wait(2.0))
+        finally:
+            worker.stop()
+
+        self.assertEqual(len(write_threads), 1)
+        self.assertNotEqual(write_threads[0], main_thread)
         self.assertEqual(
             SystemMonitor._activity_for_window(
                 "Minecraft",
@@ -155,6 +381,79 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertEqual(editor.active_filename, "sensors.py")
         self.assertEqual(editor.project_name, "retro-desk-pet")
 
+    def test_browser_work_sites_keep_specific_titles_and_context_reactions(self) -> None:
+        cases = (
+            (
+                "Open Pull Requests - GitHub - Zen Browser",
+                "github_work",
+                "Open Pull Requests",
+            ),
+            (
+                "Research outline - Google Docs - Zen Browser",
+                "study_work",
+                "Research outline",
+            ),
+            (
+                "Poster design - Photoshop - Zen Browser",
+                "creative_work",
+                "Poster design",
+            ),
+        )
+        for title, activity, expected_detail in cases:
+            with self.subTest(activity=activity):
+                state = SystemMonitor._make_window_state(
+                    title,
+                    1,
+                    1,
+                    "zen.exe",
+                    False,
+                )
+                self.assertEqual(state.activity, activity)
+                self.assertEqual(state.detail, expected_detail)
+                reaction = BrainEngine(seed=1).context_reaction(
+                    {
+                        "activity": state.activity,
+                        "app_source": state.app_source,
+                        "detail": state.detail,
+                        "active_window_title": state.title,
+                        "process_name": state.process_name,
+                    }
+                )
+                self.assertIn(expected_detail, reaction["message"])
+                self.assertNotIn("zen browser feed", reaction["message"].casefold())
+        self.assertEqual(
+            BrainEngine._safe_detail(
+                {
+                    "activity": "study_work",
+                    "detail": "Zen Browser feed",
+                    "active_window_title": "Course syllabus - Zen Browser",
+                }
+            ),
+            "Course syllabus",
+        )
+
+    def test_existing_social_dialogue_uses_patience_not_patient(self) -> None:
+        from brain.dialogue import ACTIVITY_OBSERVATIONS
+
+        lines = " ".join(ACTIVITY_OBSERVATIONS["social_media"]).casefold()
+        self.assertIn("your patience might not", lines)
+        self.assertNotIn("your patient might not", lines)
+
+    def test_special_dialogue_covers_low_battery_and_browser_hoarding(self) -> None:
+        brain = BrainEngine(seed=3)
+        battery = brain.hardware_reaction(
+            "low_battery",
+            {"battery_percent": 14},
+        )
+        browser = brain.hardware_reaction(
+            "tab_hoarder",
+            {"tab_count": 24, "browser_memory_mb": 3200},
+        )
+
+        self.assertIn("14%", battery["message"])
+        self.assertIn("24 tabs", browser["message"])
+        self.assertIn("3.1 GB", browser["message"])
+
     def test_foreground_browser_titles_keep_full_entity_and_strip_all_suffixes(self) -> None:
         youtube = SystemMonitor._make_window_state(
             "A very useful keyboard restoration guide - YouTube - Google Chrome",
@@ -177,6 +476,20 @@ class ContextualReactionTests(unittest.TestCase):
             "explorer.exe",
             False,
         )
+        zen_youtube = SystemMonitor._make_window_state(
+            "The Eminence in Shadow: Lost Echoes - YouTube - Zen Browser",
+            1,
+            1,
+            "zen.exe",
+            False,
+        )
+        zen_youtube_home = SystemMonitor._make_window_state(
+            "YouTube - Zen Browser",
+            1,
+            1,
+            "zen.exe",
+            False,
+        )
 
         self.assertEqual(youtube.activity, "youtube_video")
         self.assertEqual(
@@ -185,6 +498,23 @@ class ContextualReactionTests(unittest.TestCase):
         )
         self.assertEqual(desktop.activity, "idle_desktop")
         self.assertEqual(background_explorer.activity, "idle_desktop")
+        self.assertEqual(zen_youtube.activity, "youtube_video")
+        self.assertEqual(zen_youtube.detail, "The Eminence in Shadow: Lost Echoes")
+        self.assertEqual(zen_youtube_home.detail, "YouTube")
+
+    def test_desktop_shell_window_classes_always_report_idle(self) -> None:
+        for window_class in ("Progman", "WorkerW", "Shell_TrayWnd"):
+            with self.subTest(window_class=window_class):
+                state = SystemMonitor._make_window_state(
+                    "A stale editor title",
+                    1,
+                    1,
+                    "code.exe",
+                    False,
+                    window_class=window_class,
+                )
+                self.assertEqual(state.activity, "idle_desktop")
+                self.assertEqual(state.detail, "Desktop")
 
     def test_music_markers_and_exact_foreground_game_process(self) -> None:
         music = SystemMonitor._make_window_state(
@@ -249,6 +579,28 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertEqual((home.activity, home.detail), ("pinterest", "Pinterest home feed"))
         self.assertEqual((ai_chat.activity, ai_chat.detail), ("ai_chat", "ChatGPT"))
 
+    def test_all_supported_ai_chat_sites_are_classified_separately(self) -> None:
+        for provider in ("ChatGPT", "Gemini", "Claude", "Groq", "DeepSeek", "Perplexity", "Copilot"):
+            with self.subTest(provider=provider):
+                state = SystemMonitor._make_window_state(
+                    f"Help with Python - {provider} - Zen Browser",
+                    1,
+                    1,
+                    "zen.exe",
+                    False,
+                )
+                self.assertEqual(state.activity, "ai_chat")
+                self.assertEqual(state.app_source, provider.casefold())
+                reaction = self.brain.context_reaction(
+                    {
+                        "activity": state.activity,
+                        "app_source": state.app_source,
+                        "detail": state.detail,
+                        "process_name": "zen.exe",
+                    }
+                )
+                self.assertIn(provider, reaction["message"])
+
     def test_spotify_window_titles_separate_track_metadata_and_browsing_state(self) -> None:
         track = SystemMonitor._make_window_state(
             "Artist Name - Song Title",
@@ -293,6 +645,54 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertIsNotNone(reaction)
         self.assertIn("ChatGPT", reaction["message"])
         self.assertNotIn("file in front", reaction["message"].lower())
+        self.assertIn("Python", reaction["message"])
+
+    def test_ai_chat_does_not_start_coding_auto_mode_timer(self) -> None:
+        ai_telemetry = replace(
+            ActivitySnapshot(
+                cpu_percent=10,
+                ram_percent=40,
+                battery_percent=None,
+                battery_plugged_in=None,
+                is_charging=None,
+                cpu_temperature_c=None,
+                system_temperature_c=None,
+                hour=12,
+                late_night=False,
+                active_window_title="Help with Python - Gemini",
+                app_source="gemini",
+                window_changed=False,
+                activity="ai_chat",
+                last_activity=None,
+                fullscreen=False,
+                coding_detected=False,
+                sampled_at=1.0,
+            ),
+        )
+        app = PetApp.__new__(PetApp)
+        QObject.__init__(app)
+        app._mode = "chill"
+        app._mode_manual_override = False
+        app._mode_candidate_since = 100.0
+        app._chill_candidate_since = None
+        app._work_activity_since = None
+        app._break_reminded = False
+        app._sprint_deadline = None
+        app._current_goal = ""
+        app._goal_completed = False
+        app.monitor = Mock(latest_snapshot=ai_telemetry)
+        app.pet_window = Mock()
+        app.reaction_worker = Mock()
+        app.brain = Mock()
+        app._update_companion_status = Mock()
+        app._show_reaction = Mock()
+
+        PetApp._update_companion_logic(app, ai_telemetry, 280.0)
+
+        self.assertEqual(app._mode, "chill")
+        self.assertIsNone(app._mode_candidate_since)
+        app.reaction_worker.submit.assert_not_called()
+
 
     def test_open_coding_process_does_not_reclassify_foreground_browser(self) -> None:
         monitor = SystemMonitor.__new__(SystemMonitor)
@@ -364,6 +764,9 @@ class ContextualReactionTests(unittest.TestCase):
         app._last_activity_reaction_at = 0.0
         app._last_observed_late_night = False
         app._activity_sprite_state = None
+        app._mode = "chill"
+        app._sprint_deadline = None
+        app._current_goal = ""
         app._show_reaction = Mock()
         app._sync_pet_state = Mock()
         app.activity_debounce_timer = Mock()
@@ -476,6 +879,54 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertIsNotNone(reaction)
         self.assertIn("keyboard repair guide", reaction["message"].lower())
         self.assertEqual(reaction["mood"], "smug")
+
+    def test_video_title_is_used_once_then_ambient_comments_track_time(self) -> None:
+        brain = BrainEngine(seed=2)
+        telemetry = {
+            "activity": "youtube_video",
+            "detail": "Lost Echoes Trailer",
+            "app_source": "youtube",
+            "process_name": "zen.exe",
+        }
+        with patch(
+            "brain.engine.time.monotonic",
+            side_effect=(100.0, 145.0, 160.0),
+        ):
+            first = brain.context_reaction(telemetry)
+            follow_up = brain.ambient_reaction(telemetry)
+            next_video = brain.context_reaction(
+                {**telemetry, "detail": "A different trailer"}
+            )
+
+        self.assertIn("Lost Echoes Trailer", first["message"])
+        self.assertNotIn("Lost Echoes Trailer", follow_up["message"])
+        self.assertIn("1 min", follow_up["message"])
+        self.assertAlmostEqual(brain.current_activity_duration_seconds, 0.0)
+        self.assertIn("A different trailer", next_video["message"])
+        self.assertEqual(brain.last_mentioned_title, "A different trailer")
+
+    def test_song_title_is_used_once_in_chill_mode(self) -> None:
+        brain = BrainEngine(seed=3)
+        telemetry = {
+            "activity": "spotify",
+            "detail": "Night Drive",
+            "media_title": "Night Drive",
+            "media_artist": "Pixel Dreams",
+            "media_state": "playing",
+            "app_source": "spotify",
+        }
+        with patch(
+            "brain.engine.time.monotonic",
+            side_effect=(200.0, 245.0),
+        ):
+            first = brain.chill_activity_reaction(telemetry)
+            follow_up = brain.chill_activity_reaction(telemetry)
+
+        self.assertIn("Night Drive", first["message"])
+        self.assertNotIn("Night Drive", follow_up["message"])
+        self.assertIn("1 min", follow_up["message"])
+        self.assertEqual(brain.last_mentioned_title, "Night Drive")
+        self.assertEqual(brain.current_activity_duration_seconds, 45.0)
 
     def test_context_reaction_uses_clean_activity_details(self) -> None:
         reaction = self.brain.context_reaction(
@@ -612,6 +1063,8 @@ class ContextualReactionTests(unittest.TestCase):
             unread_notification_count=3,
         )
         app = PetApp.__new__(PetApp)
+        QObject.__init__(app)
+        app.pet_window = Mock()
         app._last_unread_count = 2
         app._last_reactive_alert_at = {}
         app._resource_alert_states = {"high_cpu": False, "high_ram": False}
@@ -628,6 +1081,47 @@ class ContextualReactionTests(unittest.TestCase):
                 ("hardware", 0),
             ],
         )
+
+    def test_low_battery_and_tab_hoarder_alerts_have_independent_cooldowns(self) -> None:
+        telemetry = replace(
+            SystemMonitor._empty_snapshot(),
+            battery_percent=18,
+            is_charging=False,
+            activity="youtube_video",
+            tab_count=24,
+            browser_memory_mb=2600,
+        )
+        app = PetApp.__new__(PetApp)
+        QObject.__init__(app)
+        app._last_unread_count = 0
+        app._last_reactive_alert_at = {}
+        app._resource_alert_states = {"high_cpu": False, "high_ram": False}
+        app.pet_window = Mock()
+        app.reaction_worker = Mock()
+
+        with patch("main.time.monotonic", return_value=10_000.0):
+            PetApp._check_reactive_alerts(app, telemetry)
+            PetApp._check_reactive_alerts(app, telemetry)
+
+        events = [
+            call.args[2][0]
+            for call in app.reaction_worker.submit.call_args_list
+            if call.args[0] == "hardware"
+        ]
+        self.assertEqual(events, ["low_battery", "tab_hoarder"])
+
+        app._last_reactive_alert_at = {}
+        app.reaction_worker.reset_mock()
+        with patch("main.time.monotonic", return_value=10_000.0):
+            PetApp._check_reactive_alerts(
+                app,
+                replace(telemetry, is_charging=True),
+            )
+        self.assertNotIn("low_battery", [
+            call.args[2][0]
+            for call in app.reaction_worker.submit.call_args_list
+            if call.args[0] == "hardware"
+        ])
 
     def test_context_fallback_calls_out_repeated_recent_activity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

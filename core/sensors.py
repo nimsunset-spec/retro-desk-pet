@@ -7,6 +7,7 @@ import ctypes
 import importlib
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -81,8 +82,38 @@ class ActivitySnapshot(Telemetry):
     project_name: str = ""
     ram_used_gb: float = 0.0
     ram_total_gb: float = 0.0
+    browser_memory_mb: float = 0.0
     background_processes: tuple[dict[str, str | float | int], ...] = ()
     activity_changed: bool = False
+    foreground_bounds: tuple[int, int, int, int] | None = None
+    taskbar_bounds: tuple[int, int, int, int] | None = None
+
+    @property
+    def broad_category(self) -> str:
+        """Return the small set of categories used for daily summaries and focus mode."""
+        if self.activity in {
+            "coding",
+            "terminal",
+            "ai_chat",
+            "productivity",
+            "github_work",
+            "study_work",
+            "creative_work",
+        }:
+            return "focus_work"
+        if self.activity == "gaming":
+            return "gaming"
+        if self.activity in {
+            "youtube_music",
+            "youtube_video",
+            "spotify",
+            "spotify_browsing",
+            "pinterest",
+            "social_media",
+            "browsing",
+        }:
+            return "entertainment_browsing"
+        return "idle"
 
     @property
     def activity_signature(self) -> tuple[str, str, str, str]:
@@ -121,6 +152,8 @@ class ActiveWindowState:
     media_title: str = ""
     media_artist: str = ""
     media_state: str = "unknown"
+    frame_bounds: tuple[int, int, int, int] | None = None
+    taskbar_bounds: tuple[int, int, int, int] | None = None
 
     @property
     def signature(self) -> tuple[int | None, int | None, str]:
@@ -179,7 +212,7 @@ class SystemMonitor:
             "alacritty",
             "xterm",
         ),
-        "git_github": ("github", "gitlab", "gitkraken", "sourcetree", "git gui"),
+        "github_work": ("github", "gitlab", "gitkraken", "sourcetree", "git gui"),
         "ai_chat": (
             "chatgpt",
             "claude",
@@ -205,19 +238,43 @@ class SystemMonitor:
             "telegram",
         ),
         "social_chat": ("discord", "whatsapp", "telegram", "reddit", "twitter", " x "),
-        "docs_study": (
+        "study_work": (
             "notion",
             "obsidian",
             "pdf",
             "word",
             "google docs",
+            "microsoft word",
+            "google sheets",
+            "microsoft excel",
+            "excel",
+            "powerpoint",
+            "google slides",
+            "slides",
+            "acrobat",
+            "sumatrapdf",
+            "wikipedia",
+            "coursera",
+            "canvas",
+            "khan academy",
             "stackoverflow",
             "stack overflow",
             "libreoffice writer",
             "okular",
             "evince",
         ),
-        "design_art": ("figma", "photoshop", "blender", "aseprite", "canva", "krita", "gimp"),
+        "creative_work": (
+            "figma",
+            "photoshop",
+            "illustrator",
+            "blender",
+            "premiere",
+            "capcut",
+            "aseprite",
+            "canva",
+            "krita",
+            "gimp",
+        ),
         "file_system": (
             "file explorer",
             "recycle bin",
@@ -309,6 +366,7 @@ class SystemMonitor:
         self._process_last_active: dict[int, float] = {}
         self._coding_app_running = False
         self._top_processes: tuple[dict[str, str | float | int], ...] = ()
+        self._browser_memory_mb = 0.0
         self._last_process_audit = 0.0
         self._notification_count = 0
         self._notification_apps: tuple[str, ...] = ()
@@ -358,6 +416,7 @@ class SystemMonitor:
             if temperature_error:
                 errors.append(temperature_error)
             top_processes = self._audit_processes(state.process_id, time.monotonic())
+            browser_memory_mb = getattr(self, "_browser_memory_mb", 0.0)
         else:
             cpu_percent = cached_snapshot.cpu_percent
             ram_percent = cached_snapshot.ram_percent
@@ -369,6 +428,7 @@ class SystemMonitor:
             cpu_temperature_c = cached_snapshot.cpu_temperature_c
             system_temperature_c = cached_snapshot.system_temperature_c
             top_processes = cached_snapshot.top_processes
+            browser_memory_mb = cached_snapshot.browser_memory_mb
         if state.error:
             errors.append(state.error)
         hour = datetime.now().hour
@@ -486,6 +546,7 @@ class SystemMonitor:
             project_name=state.project_name,
             ram_used_gb=ram_used_gb,
             ram_total_gb=ram_total_gb,
+            browser_memory_mb=browser_memory_mb,
             background_processes=background_processes,
         )
 
@@ -539,6 +600,7 @@ class SystemMonitor:
         processes: list[dict[str, str | float | int]] = []
         active_ids: set[int] = set()
         coding_app_running = False
+        browser_memory_mb = 0.0
         for process in psutil.process_iter(["pid", "name", "memory_info"]):
             try:
                 pid = int(process.info["pid"])
@@ -557,6 +619,8 @@ class SystemMonitor:
                     if memory_info is not None
                     else 0.0
                 )
+                if name.casefold() in self._BROWSER_EXECUTABLES:
+                    browser_memory_mb += memory_mb
                 cpu_percent = float(process.cpu_percent(interval=None))
             except (psutil.Error, OSError, TypeError, ValueError):
                 continue
@@ -581,6 +645,7 @@ class SystemMonitor:
             reverse=True,
         )
         self._top_processes = tuple(ranked[:8])
+        self._browser_memory_mb = round(browser_memory_mb, 1)
         self._coding_app_running = coding_app_running
         return self._top_processes
 
@@ -626,6 +691,14 @@ class SystemMonitor:
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindow.argtypes = [wintypes.HWND, ctypes.c_uint]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
         user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -639,18 +712,152 @@ class SystemMonitor:
         window_handle = user32.GetForegroundWindow()
         if not window_handle:
             return self._make_window_state("", None, None, "", False)
-        title_length = user32.GetWindowTextLengthW(window_handle)
-        title_buffer = ctypes.create_unicode_buffer(max(title_length + 1, 2))
-        user32.GetWindowTextW(window_handle, title_buffer, len(title_buffer))
-        process_id = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(window_handle, ctypes.byref(process_id))
-        process_id_value = int(process_id.value) or None
-        process_name = ""
-        if process_id_value is not None:
+
+        def window_info(handle: int) -> tuple[str, str, int | None, str]:
+            class_buffer = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(handle, class_buffer, len(class_buffer))
+            title_length = user32.GetWindowTextLengthW(handle)
+            title_buffer = ctypes.create_unicode_buffer(max(title_length + 1, 2))
+            user32.GetWindowTextW(handle, title_buffer, len(title_buffer))
+            process_id = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(handle, ctypes.byref(process_id))
+            process_id_value = int(process_id.value) or None
+            process_name = ""
+            if process_id_value is not None:
+                try:
+                    process_name = psutil.Process(process_id_value).name()
+                except psutil.Error:
+                    process_name = ""
+            return (
+                class_buffer.value,
+                title_buffer.value,
+                process_id_value,
+                process_name,
+            )
+
+        def window_bounds(handle: int) -> tuple[int, int, int, int] | None:
+            rect = wintypes.RECT()
             try:
-                process_name = psutil.Process(process_id_value).name()
-            except psutil.Error:
-                process_name = ""
+                dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+                get_attribute = dwmapi.DwmGetWindowAttribute
+                get_attribute.argtypes = [
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.RECT),
+                    wintypes.DWORD,
+                ]
+                get_attribute.restype = ctypes.c_long
+                if get_attribute(
+                    handle,
+                    9,
+                    ctypes.byref(rect),
+                    ctypes.sizeof(rect),
+                ) == 0:
+                    bounds = self._normalize_rect(rect)
+                    if bounds is not None:
+                        return bounds
+            except (AttributeError, OSError):
+                get_attribute = None
+            user32.GetWindowRect.argtypes = [
+                wintypes.HWND,
+                ctypes.POINTER(wintypes.RECT),
+            ]
+            user32.GetWindowRect.restype = wintypes.BOOL
+            if user32.GetWindowRect(handle, ctypes.byref(rect)):
+                return self._normalize_rect(rect)
+            return None
+
+        def taskbar_bounds() -> tuple[int, int, int, int] | None:
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            taskbar = user32.FindWindowW("Shell_TrayWnd", None)
+            return window_bounds(taskbar) if taskbar else None
+
+        def is_cloaked(handle: int) -> bool:
+            try:
+                dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+                get_attribute = dwmapi.DwmGetWindowAttribute
+                get_attribute.argtypes = [
+                    wintypes.HWND,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                    wintypes.DWORD,
+                ]
+                get_attribute.restype = ctypes.c_long
+                cloaked = wintypes.DWORD()
+                return get_attribute(
+                    handle,
+                    14,
+                    ctypes.byref(cloaked),
+                    ctypes.sizeof(cloaked),
+                ) == 0 and bool(cloaked.value)
+            except (AttributeError, OSError):
+                return False
+
+        class_name, title, process_id_value, process_name = window_info(window_handle)
+        taskbar_rect = taskbar_bounds()
+        if self._is_desktop_window_class(class_name):
+            return self._make_window_state(
+                title,
+                int(window_handle),
+                process_id_value,
+                process_name,
+                False,
+                window_class=class_name,
+                frame_bounds=window_bounds(window_handle),
+                taskbar_bounds=taskbar_rect,
+            )
+
+        if process_id_value == os.getpid():
+            candidate = user32.GetWindow(window_handle, 2)
+            for _ in range(64):
+                if not candidate:
+                    break
+                candidate_id = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(candidate, ctypes.byref(candidate_id))
+                if (
+                    candidate_id.value != process_id_value
+                    and user32.IsWindowVisible(candidate)
+                    and not user32.IsIconic(candidate)
+                    and not is_cloaked(candidate)
+                ):
+                    (
+                        candidate_class,
+                        candidate_title,
+                        candidate_process_id,
+                        candidate_process_name,
+                    ) = window_info(candidate)
+                    if self._is_desktop_window_class(candidate_class):
+                        return self._make_window_state(
+                            candidate_title,
+                            int(candidate),
+                            candidate_process_id,
+                            candidate_process_name,
+                            False,
+                            window_class=candidate_class,
+                            frame_bounds=window_bounds(candidate),
+                            taskbar_bounds=taskbar_rect,
+                        )
+                    return self._make_window_state(
+                        candidate_title,
+                        int(candidate),
+                        candidate_process_id,
+                        candidate_process_name,
+                        False,
+                        window_class=candidate_class,
+                        frame_bounds=window_bounds(candidate),
+                        taskbar_bounds=taskbar_rect,
+                    )
+                candidate = user32.GetWindow(candidate, 2)
+            return self._make_window_state(
+                "",
+                int(window_handle),
+                process_id_value,
+                process_name,
+                False,
+                window_class="Progman",
+                taskbar_bounds=taskbar_rect,
+            )
 
         rectangle = wintypes.RECT()
         user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
@@ -665,7 +872,6 @@ class SystemMonitor:
                 and rectangle.right - rectangle.left >= screen_width - 2
                 and rectangle.bottom - rectangle.top >= screen_height - 2
             )
-        title = title_buffer.value
         combined_title = f"{process_name} {title}".lower()
         browser_tabs: tuple[str, ...] = ()
         return self._make_window_state(
@@ -675,6 +881,9 @@ class SystemMonitor:
             process_name=process_name,
             fullscreen=fullscreen,
             browser_tabs=browser_tabs,
+            window_class=class_name,
+            frame_bounds=window_bounds(window_handle),
+            taskbar_bounds=taskbar_rect,
         )
 
     def _read_desktop_active_window(self) -> ActiveWindowState:
@@ -727,6 +936,9 @@ class SystemMonitor:
         fullscreen: bool,
         error: str | None = None,
         browser_tabs: tuple[str, ...] = (),
+        window_class: str = "",
+        frame_bounds: tuple[int, int, int, int] | None = None,
+        taskbar_bounds: tuple[int, int, int, int] | None = None,
     ) -> ActiveWindowState:
         normalized = " ".join(title.split())
         site_title = cls._strip_title_suffixes(
@@ -743,6 +955,7 @@ class SystemMonitor:
                 "vivaldi",
                 "chromium",
                 "zen browser",
+                "zen",
             },
         )
         process_basename = process_name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
@@ -751,7 +964,10 @@ class SystemMonitor:
         spotify_title = ""
         spotify_artist = ""
         spotify_state = "unknown"
-        if process_basename == "explorer.exe" and (
+        if cls._is_desktop_window_class(window_class):
+            activity = "idle_desktop"
+            cleaned_title = ""
+        elif process_basename == "explorer.exe" and (
             not normalized
             or normalized.casefold() in {"program manager", "desktop", "windows spotlight"}
             or "desktop" in normalized.casefold()
@@ -783,10 +999,20 @@ class SystemMonitor:
             lowered_title = site_title.casefold()
             if any(
                 cls._matches_keyword(lowered_title, marker)
-                for marker in ("chatgpt", "claude", "gemini")
+                for marker in cls._ACTIVITY_KEYWORDS["ai_chat"]
             ):
                 activity = "ai_chat"
+                cleaned_title = cls._clean_window_title(normalized) or cls._word_boundary_limit(
+                    site_title,
+                    45,
+                )
             elif "youtube" in lowered_title:
+                youtube_title = re.sub(
+                    r"\s+(?:-|—|\|)\s+youtube\s*$",
+                    "",
+                    site_title,
+                    flags=re.IGNORECASE,
+                ).strip(" -—|")
                 music_markers = (
                     "mv",
                     "official video",
@@ -803,10 +1029,68 @@ class SystemMonitor:
                 activity = (
                     "youtube_music"
                     if any(
-                        cls._matches_keyword(lowered_title, marker)
+                        cls._matches_keyword(youtube_title.casefold(), marker)
                         for marker in music_markers
                     )
                     else "youtube_video"
+                )
+                cleaned_title = cls._clean_window_title(youtube_title) if youtube_title else "YouTube"
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["github_work"]
+            ):
+                activity = "github_work"
+                cleaned_title = cls._strip_service_prefix(
+                    cls._clean_window_title(normalized),
+                    ("GitHub", "GitLab", "GitKraken", "SourceTree"),
+                )
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["study_work"]
+            ):
+                activity = "study_work"
+                cleaned_title = cls._strip_service_prefix(
+                    cls._clean_window_title(normalized),
+                    (
+                        "Google Docs",
+                        "Microsoft Word",
+                        "Word",
+                        "Notion",
+                        "Obsidian",
+                        "Adobe Acrobat",
+                        "Acrobat",
+                        "SumatraPDF",
+                        "Google Sheets",
+                        "Microsoft Excel",
+                        "Excel",
+                        "PowerPoint",
+                        "Google Slides",
+                        "Slides",
+                        "Wikipedia",
+                        "Coursera",
+                        "Canvas",
+                        "Khan Academy",
+                    ),
+                )
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["creative_work"]
+            ):
+                activity = "creative_work"
+                cleaned_title = cls._strip_service_prefix(
+                    cls._clean_window_title(normalized),
+                    (
+                        "Figma",
+                        "Canva",
+                        "Photoshop",
+                        "Illustrator",
+                        "Blender",
+                        "Premiere",
+                        "CapCut",
+                        "Aseprite",
+                        "Krita",
+                        "GIMP",
+                    ),
                 )
             elif "pinterest" in lowered_title:
                 activity = "pinterest"
@@ -906,7 +1190,26 @@ class SystemMonitor:
             media_title=spotify_title,
             media_artist=spotify_artist,
             media_state=spotify_state,
+            frame_bounds=frame_bounds,
+            taskbar_bounds=taskbar_bounds,
         )
+
+    @staticmethod
+    def _normalize_rect(rect: object) -> tuple[int, int, int, int] | None:
+        try:
+            left = int(getattr(rect, "left"))
+            top = int(getattr(rect, "top"))
+            right = int(getattr(rect, "right"))
+            bottom = int(getattr(rect, "bottom"))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if right <= left or bottom <= top:
+            return None
+        return left, top, right, bottom
+
+    @staticmethod
+    def _is_desktop_window_class(window_class: str) -> bool:
+        return window_class.casefold() in {"progman", "workerw", "shell_traywnd"}
 
     @staticmethod
     def _clean_window_title(title: str) -> str:
@@ -927,11 +1230,44 @@ class SystemMonitor:
             "spotify free",
             "spotify premium",
             "pinterest",
+            "chatgpt",
+            "claude",
+            "gemini",
+            "copilot",
+            "deepseek",
+            "deepseak",
+            "groq",
+            "perplexity",
             "visual studio code",
             "vs code",
             "pycharm",
             "cursor",
             "visual studio",
+            "github",
+            "gitlab",
+            "google docs",
+            "microsoft word",
+            "google sheets",
+            "microsoft excel",
+            "excel",
+            "powerpoint",
+            "google slides",
+            "slides",
+            "notion",
+            "obsidian",
+            "acrobat",
+            "sumatrapdf",
+            "wikipedia",
+            "coursera",
+            "canvas",
+            "khan academy",
+            "figma",
+            "canva",
+            "photoshop",
+            "illustrator",
+            "blender",
+            "premiere",
+            "capcut",
         }
         cleaned = re.sub(r"^\(\d+\)\s*", "", title.strip())
         return SystemMonitor._strip_title_suffixes(cleaned, suffixes).strip(" -|—")
@@ -944,6 +1280,19 @@ class SystemMonitor:
             if match is None or match.group(1).strip().casefold() not in suffixes:
                 return cleaned
             cleaned = cleaned[:match.start()].strip()
+
+    @staticmethod
+    def _strip_service_prefix(title: str, services: tuple[str, ...]) -> str:
+        cleaned = title.strip()
+        for service in sorted(services, key=len, reverse=True):
+            match = re.match(
+                rf"^{re.escape(service)}\s*(?:[-—|:]\s*)",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                return cleaned[match.end():].strip(" -|—") or cleaned
+        return cleaned
 
     @staticmethod
     def _word_boundary_limit(text: str, limit: int = 45) -> str:
@@ -1252,12 +1601,25 @@ class SystemMonitor:
                             active_filename=state.active_filename,
                             project_name=state.project_name,
                             last_activity=self._last_activity,
+                            activity=state.activity,
+                            coding_detected=state.activity in {"coding", "terminal"},
                             window_handle=state.window_handle,
                             process_id=state.process_id,
                             process_name=state.process_name,
                             fullscreen=state.fullscreen,
+                            foreground_bounds=state.frame_bounds,
+                            taskbar_bounds=state.taskbar_bounds,
                             window_changed=event is not None,
                             sampled_at=time.time(),
+                        )
+                        signature = snapshot.activity_signature
+                        activity_changed = signature != self._last_activity_signature
+                        self._last_activity_signature = signature
+                        snapshot = replace(
+                            snapshot,
+                            foreground_bounds=state.frame_bounds,
+                            taskbar_bounds=state.taskbar_bounds,
+                            activity_changed=activity_changed,
                         )
                         self._snapshot = snapshot
                         window_callback = self._window_callback
@@ -1277,6 +1639,8 @@ class SystemMonitor:
                             self._last_activity_signature = signature
                             snapshot = replace(
                                 snapshot,
+                                foreground_bounds=state.frame_bounds,
+                                taskbar_bounds=state.taskbar_bounds,
                                 activity_changed=activity_changed,
                             )
                             self._snapshot = snapshot
@@ -1454,7 +1818,6 @@ class WindowsNotificationListener:
     def start(self) -> None:
         """Start the notification listener without touching WinRT on the caller thread."""
         if sys.platform != "win32":
-            self._report_status("Windows notification listening is only available on Windows.")
             return
         if self._thread is not None and self._thread.is_alive():
             return
@@ -1474,9 +1837,7 @@ class WindowsNotificationListener:
         try:
             asyncio.run(self._listen())
         except Exception as error:
-            self._report_status(
-                f"Windows notification listener stopped: {type(error).__name__}: {error}"
-            )
+            LOGGER.debug("Windows notification polling disabled: %s", error, exc_info=True)
 
     async def _listen(self) -> None:
         notifications_module = importlib.import_module(
@@ -1494,16 +1855,9 @@ class WindowsNotificationListener:
         try:
             access_status = await listener.request_access_async()
         except Exception as error:
-            self._report_status(
-                "Windows notification permission could not be checked. "
-                f"App and window detection will continue: {error}"
-            )
+            LOGGER.debug("Windows notification permission is unavailable: %s", error)
             return
         if access_status != UserNotificationListenerAccessStatus.ALLOWED:
-            self._report_status(
-                "Windows notification access is disabled or was not granted. "
-                "Enable notification access in Windows Settings to track toasts."
-            )
             return
 
         loop = asyncio.get_running_loop()
@@ -1515,10 +1869,7 @@ class WindowsNotificationListener:
             try:
                 notification = await listener.get_notification(notification_id)
             except Exception as error:
-                self._report_status(
-                    "A Windows notification could not be read; app and window "
-                    f"detection will continue: {error}"
-                )
+                LOGGER.debug("A Windows notification could not be read: %s", error)
                 return
             if notification is not None:
                 self._deliver(notification)

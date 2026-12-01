@@ -4,16 +4,26 @@ from __future__ import annotations
 
 import math
 import sys
+import time
 from pathlib import Path
 
-from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCursor, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QPoint,
+    QPropertyAnimation,
+    QSequentialAnimationGroup,
+    Qt,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
     QMenu,
     QSystemTrayIcon,
-    QVBoxLayout,
+    QHBoxLayout,
     QWidget,
 )
 
@@ -27,6 +37,47 @@ PET_STATES = {"idle", "happy", "sleepy", "hungry", "sassy"}
 class AnimatedSprite(QLabel):
     """Draw the current pixel sprite with a low-cost state-specific motion."""
 
+    _HEART_PIXELS = frozenset(
+        {(x, y) for y, row in enumerate(
+            (
+                "  ##    ##   ",
+                " ####  ####  ",
+                "##############",
+                "##############",
+                "##############",
+                " ############ ",
+                "  ##########  ",
+                "   ########   ",
+                "    ######    ",
+                "     ####     ",
+                "      ##      ",
+            )
+        ) for x, pixel in enumerate(row) if pixel == "#"}
+    )
+    _ALERT_PIXELS = frozenset(
+        {(6, y) for y in range(1, 9)}
+        | {(7, y) for y in range(1, 9)}
+        | {(6, 11), (7, 11), (6, 12), (7, 12)}
+    )
+    _ANGER_PIXELS = frozenset(
+        {
+            (3, 1), (4, 1), (5, 2), (6, 3), (6, 4),
+            (10, 1), (9, 1), (8, 2), (7, 3), (7, 4),
+            (3, 12), (4, 12), (5, 11), (6, 10), (6, 9),
+            (10, 12), (9, 12), (8, 11), (7, 10), (7, 9),
+        }
+    )
+    _SLEEP_PIXELS = frozenset(
+        {
+            (1, 5), (2, 5), (3, 5), (4, 5),
+            (3, 6), (2, 7), (1, 8), (0, 9),
+            (1, 9), (2, 9), (3, 9), (4, 9),
+            (7, 0), (8, 0), (9, 0), (10, 0), (11, 0), (12, 0),
+            (11, 1), (10, 2), (9, 3), (8, 4), (7, 5),
+            (8, 6), (9, 7), (10, 8), (11, 8), (12, 8),
+        }
+    )
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -35,6 +86,13 @@ class AnimatedSprite(QLabel):
         self._state = "idle"
         self._mood = "bored"
         self._phase = 0.0
+        self._activity = "idle_desktop"
+        self._music_playing = False
+        self._sleepy_idle = False
+        self._stress_warning = False
+        self._startled = False
+        self._landing_until = 0.0
+        self._dodge_until = 0.0
         self._frame_timer = QTimer(self)
         self._frame_timer.setInterval(100)
         self._frame_timer.timeout.connect(self._advance_frame)
@@ -48,8 +106,69 @@ class AnimatedSprite(QLabel):
         self._mood = mood
         self.update()
 
+    def set_context(
+        self,
+        activity: str,
+        music_playing: bool,
+        sleepy_idle: bool,
+        stress_warning: bool,
+    ) -> None:
+        self._activity = activity
+        self._music_playing = music_playing
+        self._sleepy_idle = sleepy_idle
+        self._stress_warning = stress_warning
+        self.update()
+
+    def pop_alert(self, duration_ms: int = 550) -> None:
+        self._startled = True
+        QTimer.singleShot(duration_ms, self._clear_alert)
+        self.update()
+
+    def land(self) -> None:
+        self._landing_until = time.monotonic() + 0.24
+        self.update()
+
+    def dodge(self) -> None:
+        self._dodge_until = time.monotonic() + 0.55
+        self.update()
+
+    def wake(self) -> None:
+        self._sleepy_idle = False
+        self.pop_alert(400)
+
+    def _clear_alert(self) -> None:
+        self._startled = False
+        self.update()
+
+    @staticmethod
+    def _draw_pixel_icon(
+        painter: QPainter,
+        x: int,
+        y: int,
+        pixels: frozenset[tuple[int, int]],
+        color: str,
+    ) -> None:
+        outline = {
+            (pixel_x + dx, pixel_y + dy)
+            for pixel_x, pixel_y in pixels
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            if (pixel_x + dx, pixel_y + dy) not in pixels
+        }
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#1b1b1b"))
+        for pixel_x, pixel_y in outline:
+            painter.drawRect(x + pixel_x, y + pixel_y, 1, 1)
+        painter.setBrush(QColor(color))
+        for pixel_x, pixel_y in pixels:
+            painter.drawRect(x + pixel_x, y + pixel_y, 1, 1)
+
     def _advance_frame(self) -> None:
         self._phase = (self._phase + 0.18) % (2 * math.pi)
+        if self._landing_until and time.monotonic() >= self._landing_until:
+            self._landing_until = 0.0
+        if self._dodge_until and time.monotonic() >= self._dodge_until:
+            self._dodge_until = 0.0
         self.update()
 
     def paintEvent(self, event: object) -> None:
@@ -61,6 +180,8 @@ class AnimatedSprite(QLabel):
         y_offset = 0.0
         angle = 0.0
         scale = 0.92
+        scale_x = scale
+        scale_y = scale
         if self._state == "happy":
             y_offset = -abs(math.sin(phase * 2.0)) * 3.0
             angle = math.sin(phase * 2.0) * 2.5
@@ -79,29 +200,115 @@ class AnimatedSprite(QLabel):
             scale += math.sin(phase * 0.7) * 0.012
         if self._mood == "flustered":
             y_offset -= abs(math.sin(phase * 1.8)) * 1.4
+            angle += math.sin(phase * 5.0) * 2.2
         elif self._mood in {"annoyed", "smug"}:
             angle += math.sin(phase * 1.2) * 1.5
         elif self._mood in {"secretly_caring", "sleepy"}:
             scale += math.sin(phase * 0.55) * 0.01
 
+        if self._music_playing:
+            pulse = math.sin(phase * 2.0)
+            scale_x = scale + pulse * 0.035
+            scale_y = scale - pulse * 0.045
+            y_offset -= max(0.0, pulse) * 2.5
+        elif self._sleepy_idle:
+            breath = math.sin(phase * 0.45)
+            scale_x = scale + 0.045 + breath * 0.012
+            scale_y = scale - 0.055 + breath * 0.008
+            y_offset += 1.0
+
+        if self._startled:
+            scale_x += 0.025
+            scale_y += 0.08
+            y_offset -= 7.0
+        if self._landing_until:
+            remaining = max(0.0, self._landing_until - time.monotonic()) / 0.24
+            squish = math.sin((1.0 - remaining) * math.pi)
+            scale_x += 0.065 * squish
+            scale_y -= 0.085 * squish
+        if self._dodge_until:
+            angle += math.sin(phase * 2.8) * 5.0
+
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
-        painter.translate(self.width() / 2.0, self.height() / 2.0 + y_offset)
+        painter.translate(self.width() / 2.0, self.height() * 0.58 + y_offset)
         painter.rotate(angle)
-        painter.scale(scale, scale)
+        painter.scale(scale_x, scale_y)
         painter.drawPixmap(-pixmap.width() // 2, -pixmap.height() // 2, pixmap)
+        painter.resetTransform()
+        if self._music_playing:
+            bob = int((phase * 7) % 8)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
+            painter.setFont(QFont("Consolas", 11, QFont.Weight.Bold))
+            painter.setPen(QColor("#ad4b9b"))
+            painter.drawText(7, max(12, 20 - bob), "♪")
+            painter.drawText(48, max(10, 15 - (bob + 3) % 8), "♪")
+        if self._sleepy_idle:
+            lift = int((phase * 5) % 12)
+            self._draw_pixel_icon(
+                painter,
+                42,
+                max(4, 12 - lift),
+                self._SLEEP_PIXELS,
+                "#d9f3ff",
+            )
+        if self._mood in {"annoyed", "judging"}:
+            self._draw_pixel_icon(
+                painter,
+                43,
+                3,
+                self._ANGER_PIXELS,
+                "#d6293e",
+            )
+        if self._mood in {"flustered", "secretly_caring"}:
+            lift = int((phase * 6) % 12)
+            self._draw_pixel_icon(
+                painter,
+                4,
+                max(2, 14 - lift),
+                self._HEART_PIXELS,
+                "#ff78a6",
+            )
+        if self._startled:
+            self._draw_pixel_icon(
+                painter,
+                25,
+                1,
+                self._ALERT_PIXELS,
+                "#ffd43b",
+            )
+            painter.setBrush(QColor("#fff8d6"))
+            painter.drawRect(31, 4, 2, 5)
+            painter.drawRect(31, 12, 2, 1)
+        if self._stress_warning:
+            pulse = int((math.sin(phase * 2.0) + 1.0) * 1.5)
+            painter.setPen(QColor("#a83232"))
+            painter.setBrush(QColor("#ffe07a"))
+            painter.drawRect(25 - pulse // 2, 2 - pulse // 2, 15 + pulse, 13 + pulse)
+            painter.setPen(QColor("#8c2626"))
+            painter.drawText(27 - pulse // 2, 13, "[!]")
         painter.end()
 
 
 class PetWindow(QWidget):
     """Always-on-top frameless sprite with care and tray menus."""
 
+    PERCH_SETTLE_MILLISECONDS = 2500
+    PERCH_GLIDE_MILLISECONDS = 500
+    PERCH_TARGET_DEADBAND = 25
+
     clicked = pyqtSignal()
     double_clicked = pyqtSignal()
     position_changed = pyqtSignal()
     action_requested = pyqtSignal(str)
-    stats_requested = pyqtSignal()
     autostart_requested = pyqtSignal(bool)
+    mode_toggle_requested = pyqtSignal()
+    perching_requested = pyqtSignal(bool)
+    dragged = pyqtSignal()
+    dodge_requested = pyqtSignal()
+    goal_requested = pyqtSignal()
+    recap_requested = pyqtSignal()
+    reset_position_requested = pyqtSignal()
     MOOD_STATES = {
         "annoyed": "sassy",
         "flustered": "happy",
@@ -121,19 +328,33 @@ class PetWindow(QWidget):
         super().__init__(None, flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle(f"{pet_name} - Retro Desktop Pet")
-        self.setFixedSize(64, 64)
         self._drag_offset: QPoint | None = None
         self._press_position: QPoint | None = None
         self._dragged = False
         self._mood = "bored"
         self._sprite_pixmaps = self._load_sprites()
 
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setSpacing(4)
         self.sprite = AnimatedSprite(self)
         self.sprite.setFixedSize(64, 64)
         self.sprite.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.focus_status = QLabel(self)
+        self.focus_status.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+            True,
+        )
+        self.focus_status.setStyleSheet(
+            "color: #26334a; background: rgba(255, 246, 216, 225); "
+            "font-family: Consolas, monospace; font-size: 9px; "
+            "padding: 4px 6px; border: 1px solid #26334a;"
+        )
+        self.focus_status.hide()
+        layout.addWidget(self.sprite, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.focus_status)
+        self.setFixedSize(64, 64)
+
         self.name_label = QLabel(pet_name, self)
         self.name_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.name_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -143,11 +364,29 @@ class PetWindow(QWidget):
             "padding: 2px 5px;"
         )
         self.name_label.hide()
-        layout.addWidget(self.sprite, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._autostart_action: QAction | None = None
+        self._mode_action: QAction | None = None
+        self._perching_action: QAction | None = None
+        self._perching_enabled = False
+        self._recent_pokes: list[float] = []
+        self._pending_perch_position: QPoint | None = None
+        self._active_perch_position: QPoint | None = None
+        self._position_animation = QPropertyAnimation(self, b"pos", self)
+        self._position_animation.setDuration(self.PERCH_GLIDE_MILLISECONDS)
+        self._position_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._position_animation.finished.connect(self.sprite.land)
+        self._position_animation.finished.connect(self.position_changed.emit)
+        self._perch_settle_timer = QTimer(self)
+        self._perch_settle_timer.setSingleShot(True)
+        self._perch_settle_timer.setInterval(self.PERCH_SETTLE_MILLISECONDS)
+        self._perch_settle_timer.timeout.connect(self._apply_pending_perch)
+        self._dodge_animation = QSequentialAnimationGroup(self)
+        self._dodge_animation.finished.connect(self.sprite.land)
+        self._dodge_animation.finished.connect(self.position_changed.emit)
+        self._goal_text = ""
         self.set_state("idle")
         self._create_tray_icon()
 
@@ -180,6 +419,147 @@ class PetWindow(QWidget):
         self.sprite.set_mood(mood)
         self.set_state(self.MOOD_STATES[mood])
 
+    def set_animation_context(
+        self,
+        activity: str,
+        music_playing: bool,
+        sleepy_idle: bool,
+        stress_warning: bool,
+    ) -> None:
+        self.sprite.set_context(activity, music_playing, sleepy_idle, stress_warning)
+
+    @property
+    def perching_enabled(self) -> bool:
+        return self._perching_enabled
+
+    def set_perching_enabled(self, enabled: bool) -> None:
+        self._perching_enabled = bool(enabled)
+        if not self._perching_enabled:
+            self._perch_settle_timer.stop()
+            self._pending_perch_position = None
+            self._active_perch_position = None
+            self._position_animation.stop()
+        if self._perching_action is not None:
+            previous = self._perching_action.blockSignals(True)
+            self._perching_action.setChecked(self._perching_enabled)
+            self._perching_action.blockSignals(previous)
+
+    def wake(self) -> None:
+        self.sprite.wake()
+
+    def ensure_on_screen(self) -> None:
+        clamped = self._clamp_position(self.pos())
+        if clamped != self.pos():
+            self._perch_settle_timer.stop()
+            self._pending_perch_position = None
+            self._active_perch_position = clamped
+            self.move(clamped)
+            self.position_changed.emit()
+
+    def reset_position(self) -> None:
+        self._perch_settle_timer.stop()
+        self._pending_perch_position = None
+        self._active_perch_position = None
+        self._position_animation.stop()
+        self.move(self._clamp_position(QPoint(40, 100)))
+        self.position_changed.emit()
+
+    def _record_click(self) -> None:
+        now = time.monotonic()
+        self._recent_pokes = [
+            stamp for stamp in self._recent_pokes
+            if now - stamp <= 2.5
+        ]
+        self._recent_pokes.append(now)
+        if (
+            len(self._recent_pokes) >= 3
+            and self._mood in {"annoyed", "judging", "flustered", "secretly_caring"}
+        ):
+            self._recent_pokes.clear()
+            self.dodge_requested.emit()
+
+    def glide_to(self, position: QPoint) -> None:
+        """Settle on a stable perch before making a slow, small-jitter-free glide."""
+        target = self._clamp_position(position)
+        if (
+            self._pending_perch_position is not None
+            and self._within_perch_deadband(self.pos(), target)
+        ):
+            self._pending_perch_position = None
+            self._perch_settle_timer.stop()
+            return
+        reference = (
+            self._pending_perch_position
+            or self._active_perch_position
+            or self.pos()
+        )
+        if self._within_perch_deadband(reference, target):
+            return
+        if target == self._pending_perch_position:
+            return
+        self._position_animation.stop()
+        self._perch_settle_timer.stop()
+        self._active_perch_position = None
+        self._pending_perch_position = target
+        self._perch_settle_timer.start(self.PERCH_SETTLE_MILLISECONDS)
+
+    @classmethod
+    def _within_perch_deadband(cls, first: QPoint, second: QPoint) -> bool:
+        dx = first.x() - second.x()
+        dy = first.y() - second.y()
+        return dx * dx + dy * dy < cls.PERCH_TARGET_DEADBAND ** 2
+
+    def _apply_pending_perch(self) -> None:
+        target = self._pending_perch_position
+        self._pending_perch_position = None
+        if target is None or not self._perching_enabled:
+            return
+        if self._within_perch_deadband(self.pos(), target):
+            return
+        self._active_perch_position = target
+        self._position_animation.setStartValue(self.pos())
+        self._position_animation.setEndValue(target)
+        self._position_animation.start()
+
+    def _clamp_position(self, position: QPoint) -> QPoint:
+        screen = QApplication.screenAt(position + self.rect().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        if screen is None:
+            return position
+        available = screen.availableGeometry()
+        max_x = max(available.left(), available.right() - self.width() + 1)
+        max_y = max(available.top(), available.bottom() - self.height() + 1)
+        return QPoint(
+            min(max(position.x(), available.left()), max_x),
+            min(max(position.y(), available.top()), max_y),
+        )
+
+    def dodge_bounce(self) -> None:
+        if self._dodge_animation.state() == QAbstractAnimation.State.Running:
+            return
+        self._dodge_animation.clear()
+        start = self.pos()
+        screen = QApplication.screenAt(start + self.rect().center())
+        if screen is None:
+            screen = QApplication.primaryScreen()
+        center_x = screen.availableGeometry().center().x() if screen else start.x()
+        direction = -1 if start.x() > center_x else 1
+        hop = self._clamp_position(start + QPoint(direction * 20, -17))
+        land = self._clamp_position(start + QPoint(direction * 25, 0))
+        for origin, target, duration, easing in (
+            (start, hop, 170, QEasingCurve.Type.OutQuad),
+            (hop, land, 190, QEasingCurve.Type.InQuad),
+        ):
+            animation = QPropertyAnimation(self, b"pos", self._dodge_animation)
+            animation.setDuration(duration)
+            animation.setStartValue(origin)
+            animation.setEndValue(target)
+            animation.setEasingCurve(easing)
+            self._dodge_animation.addAnimation(animation)
+        self.sprite.dodge()
+        self._dodge_animation.start()
+
     def _create_tray_icon(self) -> None:
         self._tray_menu = self._build_context_menu()
         icon_path = SPRITE_DIR / "idle.png"
@@ -201,7 +581,9 @@ class PetWindow(QWidget):
         )
         feed = QAction("Feed", menu)
         pet = QAction("Pet", menu)
-        stats = QAction("Stats", menu)
+        mode = QAction("Switch to Work Mode (25m)", menu)
+        goal = QAction("Set Current Goal...", menu)
+        recap = QAction("Today's Recap & Stats", menu)
         autostart = QAction("Start with Windows", menu)
         autostart.setCheckable(True)
         try:
@@ -215,20 +597,86 @@ class PetWindow(QWidget):
             autostart.setChecked(False)
         autostart.toggled.connect(self.autostart_requested.emit)
         self._autostart_action = autostart
+        perching = QAction("Perch on Active Window", menu)
+        perching.setCheckable(True)
+        perching.setChecked(self._perching_enabled)
+        perching.toggled.connect(self.perching_requested.emit)
+        self._perching_action = perching
+        reset_position = QAction("Reset Position", menu)
+        reset_position.triggered.connect(self.reset_position_requested.emit)
         quit_action = QAction("Quit", menu)
         feed.triggered.connect(lambda checked=False: self.action_requested.emit("feed"))
         pet.triggered.connect(lambda checked=False: self.action_requested.emit("pet"))
-        stats.triggered.connect(self.stats_requested.emit)
+        mode.triggered.connect(self.mode_toggle_requested.emit)
+        goal.triggered.connect(self._request_goal)
+        recap.triggered.connect(self.recap_requested.emit)
         quit_action.triggered.connect(QApplication.instance().quit)
         menu.addAction(feed)
         menu.addAction(pet)
-        menu.addSeparator()
-        menu.addAction(stats)
-        menu.addSeparator()
-        menu.addAction(autostart)
+        menu.addAction(mode)
+        menu.addAction(goal)
+        menu.addAction(recap)
+        settings = menu.addMenu("Settings")
+        settings.addAction(perching)
+        settings.addAction(autostart)
+        settings.addAction(reset_position)
         menu.addSeparator()
         menu.addAction(quit_action)
+        self._mode_action = mode
         return menu
+
+    def _request_goal(self) -> None:
+        self.goal_requested.emit()
+
+    def set_companion_status(
+        self,
+        mode: str,
+        goal: str,
+        remaining_seconds: int | None,
+    ) -> None:
+        """Update the single-line focus status and mode action without database access."""
+        self._goal_text = goal
+        if mode == "work":
+            if remaining_seconds is None:
+                mode_label = "Switch to Chill Mode (open-ended)"
+                timer_label = "open-ended"
+            else:
+                minutes = max(0, (remaining_seconds + 59) // 60)
+                mode_label = f"Switch to Chill Mode ({minutes}m left)"
+                timer_label = f"{minutes}m"
+        else:
+            mode_label = "Switch to Work Mode (25m)"
+            timer_label = ""
+        if self._mode_action is not None and self._mode_action.text() != mode_label:
+            self._mode_action.setText(mode_label)
+
+        if mode == "work" or goal:
+            short_goal = " ".join(goal.split())
+            if len(short_goal) > 20:
+                short_goal = short_goal[:17].rsplit(" ", 1)[0].rstrip() + "..."
+            parts = ([timer_label or "WORK"] if mode == "work" else ["GOAL"])
+            if short_goal:
+                parts.append(short_goal)
+            status_text = "  |  ".join(parts)
+            status_text = self.focus_status.fontMetrics().elidedText(
+                status_text,
+                Qt.TextElideMode.ElideRight,
+                270,
+            )
+            if self.focus_status.text() != status_text:
+                self.focus_status.setText(status_text)
+                self.focus_status.adjustSize()
+            status_width = 280
+            if self.focus_status.width() != status_width:
+                self.focus_status.setFixedWidth(status_width)
+            self.focus_status.show()
+            target_size = 68 + status_width, 64
+            if (self.width(), self.height()) != target_size:
+                self.setFixedSize(*target_size)
+        else:
+            self.focus_status.hide()
+            if (self.width(), self.height()) != (64, 64):
+                self.setFixedSize(64, 64)
 
     def set_autostart_enabled(self, enabled: bool) -> None:
         """Synchronize the checkable startup action without emitting a toggle."""
@@ -263,7 +711,12 @@ class PetWindow(QWidget):
                 >= QApplication.startDragDistance()
             ):
                 self._dragged = True
+                self._perch_settle_timer.stop()
+                self._pending_perch_position = None
+                self._active_perch_position = None
+                self._position_animation.stop()
             if self._dragged:
+                self._position_animation.stop()
                 self.move(current_position - self._drag_offset)
                 self.position_changed.emit()
             event.accept()
@@ -272,11 +725,17 @@ class PetWindow(QWidget):
 
     def mouseReleaseEvent(self, event: object) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            was_dragged = self._dragged
             if self._press_position is not None and not self._dragged:
                 self.clicked.emit()
             self._press_position = None
             self._drag_offset = None
             self._dragged = False
+            if was_dragged:
+                self.dragged.emit()
+                self.move(self._clamp_position(self.pos()))
+            else:
+                self._record_click()
             event.accept()
             return
         self._drag_offset = None

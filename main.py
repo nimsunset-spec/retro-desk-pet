@@ -9,9 +9,11 @@ import random
 import sys
 import threading
 import time
+from datetime import date
 from typing import Any
 
 from PyQt6.QtCore import QObject, QPoint, QTimer, Qt, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import QApplication
 
 from brain.engine import BrainEngine
@@ -30,6 +32,7 @@ from core.sensors import (
     WindowChangeEvent,
     WindowsNotificationListener,
 )
+from core.window_tracker import compute_perch_target
 from ui.chat_bubble import ChatBubble
 from ui.pet_window import PetWindow
 
@@ -41,7 +44,6 @@ class SensorEventBridge(QObject):
     telemetry_updated = pyqtSignal(object)
     notification_received = pyqtSignal(object)
     notification_summary = pyqtSignal(int, object)
-    status_changed = pyqtSignal(str)
 
 
 class ReactionWorker:
@@ -78,6 +80,10 @@ class ReactionWorker:
             "stats",
             "chat_persist",
             "persist_reaction",
+            "set_mode",
+            "set_goal",
+            "complete_goal",
+            "finish_sprint",
         } else 5 if kind == "activity" else 10
         self._tasks.put((priority, next(self._task_sequence), (kind, token, payload)))
         if priority == 0:
@@ -139,6 +145,12 @@ class ReactionWorker:
                 telemetry.detail,
                 telemetry.sampled_at,
             )
+        self._memory.record_activity_time(
+            telemetry.activity,
+            telemetry.detail,
+            telemetry.app_source or telemetry.process_name,
+            telemetry.sampled_at,
+        )
         for notification_kind in payload["notifications"]:
             self._memory.record_notification(
                 telemetry.app_source or telemetry.activity,
@@ -162,6 +174,18 @@ class ReactionWorker:
         if kind == "activity":
             if not self._is_activity_current(token):
                 return None
+            if payload.get("focus_distraction"):
+                return self._brain.focus_distraction_reaction(
+                    payload["telemetry"],
+                    payload["goal"],
+                    payload["remaining_seconds"],
+                )
+            if payload.get("chill_mode"):
+                chill_reaction = self._brain.chill_activity_reaction(
+                    payload["telemetry"]
+                )
+                if chill_reaction is not None:
+                    return chill_reaction
             return self._brain.context_reaction(payload["telemetry"])
 
         if kind == "notification":
@@ -273,7 +297,77 @@ class ReactionWorker:
                 telemetry.detail,
                 telemetry.sampled_at,
             )
+            self._memory.record_activity_time(
+                telemetry.activity,
+                telemetry.detail,
+                telemetry.app_source or telemetry.process_name,
+                telemetry.sampled_at,
+            )
             return None
+
+        if kind == "track_activity":
+            telemetry = payload
+            self._memory.record_activity_time(
+                telemetry.activity,
+                telemetry.detail,
+                telemetry.app_source or telemetry.process_name,
+                telemetry.sampled_at,
+            )
+            return None
+
+        if kind == "set_mode":
+            mode, manual_override, sprint_seconds = payload
+            self._memory.set_companion_mode(
+                mode,
+                manual_override,
+                sprint_seconds,
+            )
+            return None
+
+        if kind == "set_goal":
+            self._memory.set_current_goal(str(payload))
+            return None
+
+        if kind == "complete_goal":
+            self._memory.complete_current_goal()
+            return None
+
+        if kind == "finish_sprint":
+            self._memory.finish_focus_sprint(completed=True)
+            familiarity = self._memory.familiarity_summary()
+            reaction = self._brain.focus_praise_reaction(
+                str(payload.get("goal", "")),
+                familiarity["familiarity_level"],
+                familiarity["focus_streak"],
+            )
+            reaction["_familiarity_level"] = str(familiarity["familiarity_level"])
+            reaction["_focus_streak"] = str(familiarity["focus_streak"])
+            reaction["_days_known"] = str(familiarity["days_known"])
+            self._persist_pet_reaction(reaction)
+            return reaction
+
+        if kind == "break_reminder":
+            reaction = self._brain.break_reminder_reaction()
+            self._persist_pet_reaction(reaction)
+            return reaction
+
+        if kind == "late_night_care":
+            hour, activity = payload
+            reaction = self._brain.late_night_care_reaction(hour, activity)
+            self._persist_pet_reaction(reaction)
+            return reaction
+
+        if kind == "daily_recap_stats":
+            summary = self._memory.daily_activity_summary()
+            reaction = self._brain.daily_recap_reaction(summary)
+            stats = self._memory.get_stats(persist_decay=False)
+            reaction["message"] = (
+                f'{reaction["message"]} | '
+                f'H{stats["hunger"]} E{stats["energy"]} '
+                f'J{stats["happiness"]}'
+            )
+            self._persist_pet_reaction(reaction)
+            return reaction
 
         raise ValueError(f"Unknown background task: {kind}")
 
@@ -297,7 +391,12 @@ class PetApp(QObject):
     HARDWARE_COOLDOWN_SECONDS = 3 * 60
     ACTIVITY_DEBOUNCE_SECONDS = 1.2
     ACTIVITY_ANTI_SPAM_SECONDS = 3.5
+    CODING_HINT_STABILITY_SECONDS = 3.5
     REACTIVE_ALERT_COOLDOWN_SECONDS = 60.0
+    LOW_BATTERY_ALERT_COOLDOWN_SECONDS = 15 * 60
+    TAB_HOARDER_ALERT_COOLDOWN_SECONDS = 15 * 60
+    TAB_HOARDER_TAB_THRESHOLD = 20
+    TAB_HOARDER_BROWSER_MEMORY_MB = 2500.0
     NOTIFICATION_SPEECH_GAP_SECONDS = 12.0
     NOTIFICATION_APP_COOLDOWN_SECONDS = 45.0
 
@@ -311,15 +410,46 @@ class PetApp(QObject):
         self.application.processEvents()
 
         self.memory = PetMemory()
-        self._pet_stats = self.memory.get_stats()
+        self._pet_stats = self.memory.get_stats(persist_decay=False)
+        self._familiarity = self.memory.familiarity_summary()
+        companion_state = self.memory.get_companion_state()
+        self._mode = str(companion_state["mode"])
+        self._mode_manual_override = bool(companion_state["manual_override"])
+        self._current_goal = str(companion_state["current_goal"])
+        self._goal_completed = bool(companion_state["goal_completed"])
+        self._sprint_started_at = companion_state["sprint_started_at"]
+        self._sprint_duration_seconds = companion_state["sprint_duration_seconds"]
+        sprint_remaining = self._restored_sprint_remaining()
+        self._sprint_deadline = (
+            time.monotonic() + sprint_remaining
+            if sprint_remaining is not None
+            else None
+        )
+        self._mode_candidate_since: float | None = None
+        self._coding_hint_shown = False
+        self._chill_candidate_since: float | None = None
+        self._perch_paused = False
+        self._perching_enabled = False
+        self._last_perch_signature: tuple[str, str, str, str] | None = None
+        self._idle_since: float | None = None
+        self._sleepy_wake_until = 0.0
+        self._last_cursor_position = QCursor.pos()
+        self._work_activity_since: float | None = None
+        self._break_reminded = False
+        self._last_late_night_date: date | None = None
+        self._last_activity_tracking_at = 0.0
+        self.pet_window.set_companion_status(
+            self._mode,
+            self._current_goal if not self._goal_completed else "",
+            sprint_remaining,
+        )
         self.pet_window.set_name(self._pet_stats["name"])
         self.monitor = SystemMonitor(interval_seconds=0.5, window_poll_interval_seconds=0.5)
         self.brain = BrainEngine()
         self.sensor_events = SensorEventBridge()
         self.notification_listener = WindowsNotificationListener(
             self.sensor_events.notification_received.emit,
-            self.sensor_events.status_changed.emit,
-            self.sensor_events.notification_summary.emit,
+            summary_callback=self.sensor_events.notification_summary.emit,
         )
         self._last_alert_at: dict[str, float] = {}
         self._pending_activity_reactions: list[tuple[str, dict[str, str]]] = []
@@ -360,21 +490,24 @@ class PetApp(QObject):
             self._handle_notification_summary,
             queued,
         )
-        self.sensor_events.status_changed.connect(
-            self._handle_notification_status,
-            queued,
-        )
         self.worker_result.connect(self._handle_worker_result, queued)
         self.worker_error.connect(self._handle_worker_error, queued)
         self.pet_window.action_requested.connect(self._perform_action)
-        self.pet_window.stats_requested.connect(self._show_stats)
         self.pet_window.autostart_requested.connect(
             self._handle_autostart_toggled
         )
+        self.pet_window.mode_toggle_requested.connect(self._toggle_companion_mode)
+        self.pet_window.goal_requested.connect(self._begin_goal_entry)
+        self.pet_window.perching_requested.connect(self._set_perching_enabled)
+        self.pet_window.dragged.connect(self._pause_auto_perching)
+        self.pet_window.dodge_requested.connect(self.pet_window.dodge_bounce)
+        self.pet_window.recap_requested.connect(self._request_daily_recap)
+        self.pet_window.reset_position_requested.connect(self._reset_pet_position)
         self.pet_window.clicked.connect(self._handle_poke)
         self.pet_window.double_clicked.connect(self._toggle_chat)
         self.pet_window.position_changed.connect(self._reposition_bubble_if_visible)
         self.chat_bubble.message_submitted.connect(self._handle_chat)
+        self.chat_bubble.goal_submitted.connect(self._set_goal_from_menu)
 
         self.reaction_worker = ReactionWorker(
             self.brain,
@@ -399,6 +532,7 @@ class PetApp(QObject):
         initial_telemetry = self.monitor.get_snapshot()
         self._last_observed_activity = initial_telemetry.activity
         self._last_activity_signature = self._activity_signature(initial_telemetry)
+        self._last_perch_signature = self._activity_signature(initial_telemetry)
         self.reaction_worker.submit("initial_activity", 0, initial_telemetry)
         self._last_observed_late_night = initial_telemetry.late_night
         self._last_is_charging = initial_telemetry.is_charging
@@ -416,6 +550,15 @@ class PetApp(QObject):
             initial_temperature is not None and initial_temperature > 80.0
         )
         now = time.monotonic()
+        self._last_activity_tracking_at = now
+        if self._mode == "work" and initial_telemetry.broad_category == "focus_work":
+            prior_work_start = companion_state["work_started_at"]
+            elapsed_work = (
+                max(0.0, time.time() - float(prior_work_start))
+                if prior_work_start is not None
+                else 0.0
+            )
+            self._work_activity_since = now - min(elapsed_work, 24 * 60 * 60)
         self._next_idle_daydream_at = now + self._random.uniform(360.0, 480.0)
         self._next_active_commentary_at = now + self._random.uniform(20.0, 30.0)
         self._position_bubble()
@@ -459,6 +602,245 @@ class PetApp(QObject):
 
     def _current_telemetry(self) -> ActivitySnapshot:
         return self.monitor.get_snapshot()
+
+    def _restored_sprint_remaining(self) -> int | None:
+        if self._sprint_started_at is None or self._sprint_duration_seconds is None:
+            return None
+        elapsed = max(0.0, time.time() - float(self._sprint_started_at))
+        return max(0, int(self._sprint_duration_seconds - elapsed))
+
+    def _remaining_sprint_seconds(self) -> int | None:
+        if self._sprint_deadline is None:
+            return None
+        return max(0, math.ceil(self._sprint_deadline - time.monotonic()))
+
+    def _update_companion_status(self) -> None:
+        self.pet_window.set_companion_status(
+            self._mode,
+            self._current_goal if not self._goal_completed else "",
+            self._remaining_sprint_seconds(),
+        )
+
+    def _toggle_companion_mode(self) -> None:
+        mode = "chill" if self._mode == "work" else "work"
+        self._change_companion_mode(
+            mode,
+            manual_override=True,
+            sprint_seconds=25 * 60 if mode == "work" else None,
+        )
+
+    def _change_companion_mode(
+        self,
+        mode: str,
+        manual_override: bool,
+        sprint_seconds: int | None,
+        reaction: dict[str, str] | None = None,
+    ) -> None:
+        self._mode = mode
+        self._mode_manual_override = manual_override
+        self._sprint_started_at = time.time() if mode == "work" else None
+        self._sprint_duration_seconds = sprint_seconds
+        self._sprint_deadline = (
+            time.monotonic() + sprint_seconds if sprint_seconds else None
+        )
+        self._mode_candidate_since = None
+        self._coding_hint_shown = False
+        self._chill_candidate_since = None
+        if mode == "work":
+            telemetry = self.monitor.latest_snapshot
+            self._work_activity_since = (
+                time.monotonic()
+                if telemetry.broad_category == "focus_work"
+                else None
+            )
+            self._break_reminded = False
+        else:
+            self._work_activity_since = None
+            self._break_reminded = False
+        self._update_companion_status()
+        reaction = reaction or self.brain.mode_reaction(mode, self._current_goal)
+        self._show_reaction(reaction, immediate=True)
+        self.reaction_worker.submit(
+            "set_mode",
+            0,
+            (mode, manual_override, sprint_seconds),
+        )
+        self.reaction_worker.submit("persist_reaction", 0, reaction)
+
+    def _set_goal_from_menu(self, goal: str) -> None:
+        cleaned_goal = " ".join(goal.split())
+        if len(cleaned_goal) > 160:
+            self._show_reaction(
+                {
+                    "sprite": "sassy",
+                    "mood": "annoyed",
+                    "message": "Keep that goal to one short line—160 characters max. I have limited screen space.",
+                },
+                immediate=True,
+            )
+            return
+        if cleaned_goal:
+            self._current_goal = cleaned_goal
+            self._goal_completed = False
+            self._update_companion_status()
+            reaction = {
+                "sprite": "happy",
+                "mood": "flustered",
+                "message": f"Goal noted: “{cleaned_goal}.” I will not nag. Much.",
+            }
+            self.reaction_worker.submit("set_goal", 0, cleaned_goal)
+        elif self._current_goal and not self._goal_completed:
+            self._goal_completed = True
+            self._sprint_started_at = None
+            self._sprint_duration_seconds = None
+            self._sprint_deadline = None
+            reaction = self.brain.focus_praise_reaction(
+                self._current_goal,
+                self._familiarity["familiarity_level"],
+                self._familiarity["focus_streak"],
+                completed_goal=True,
+            )
+            self.reaction_worker.submit("complete_goal", 0)
+        else:
+            return
+        self._update_companion_status()
+        self._show_reaction(reaction, immediate=True)
+        self.reaction_worker.submit("persist_reaction", 0, reaction)
+
+    def _begin_goal_entry(self) -> None:
+        self.chat_bubble.begin_goal_entry(self._current_goal)
+        self._position_bubble()
+
+    def _request_daily_recap(self) -> None:
+        self.reaction_worker.submit("daily_recap_stats", 0)
+
+    def _reset_pet_position(self) -> None:
+        self._perch_paused = True
+        self.pet_window.reset_position()
+
+    def _update_companion_logic(
+        self,
+        telemetry: ActivitySnapshot,
+        now: float,
+    ) -> None:
+        category = telemetry.broad_category
+        if self._mode == "work" and category == "focus_work":
+            if self._work_activity_since is None:
+                self._work_activity_since = now
+            if not self._break_reminded and now - self._work_activity_since >= 90 * 60:
+                self._break_reminded = True
+                self.reaction_worker.submit("break_reminder", 0)
+        elif category == "idle":
+            self._work_activity_since = None
+            self._break_reminded = False
+
+        remaining = self._remaining_sprint_seconds()
+        if self._mode == "work" and remaining is not None and remaining <= 0:
+            goal = self._current_goal
+            self._sprint_started_at = None
+            self._sprint_duration_seconds = None
+            self._sprint_deadline = None
+            self._update_companion_status()
+            self.reaction_worker.submit(
+                "finish_sprint",
+                0,
+                {"goal": goal},
+            )
+
+        today = date.today()
+        if (
+            self._mode == "chill"
+            and telemetry.hour < 4
+            and self._last_late_night_date != today
+        ):
+            self._last_late_night_date = today
+            self.reaction_worker.submit(
+                "late_night_care",
+                0,
+                (telemetry.hour, telemetry.activity.replace("_", " ")),
+            )
+
+        if self._mode_manual_override:
+            self._mode_candidate_since = None
+            self._coding_hint_shown = False
+            self._chill_candidate_since = None
+            self._update_companion_status()
+            return
+
+        focus_activities = {
+            "coding",
+            "terminal",
+            "productivity",
+            "github_work",
+            "study_work",
+            "creative_work",
+        }
+        if self._mode == "chill" and telemetry.activity in focus_activities:
+            if self._mode_candidate_since is None:
+                self._mode_candidate_since = now
+            if self.monitor.latest_snapshot.activity not in focus_activities:
+                self._mode_candidate_since = None
+                self._coding_hint_shown = False
+            elif (
+                not self._coding_hint_shown
+                and now - self._mode_candidate_since >= self.CODING_HINT_STABILITY_SECONDS
+                and not self.chat_bubble.isVisible()
+            ):
+                hint = (
+                    "Coding already? If you go on for 3 minutes I may switch to Work Mode. Purely for efficiency."
+                    if telemetry.activity in {"coding", "terminal", "github_work"}
+                    else "Working already? Stay focused for 3 minutes and I may switch to Work Mode. Purely for efficiency."
+                )
+                reaction = {
+                    "sprite": "sassy",
+                    "mood": "smug",
+                    "message": hint,
+                }
+                self._coding_hint_shown = True
+                self._show_reaction(reaction, immediate=True)
+                self.reaction_worker.submit("persist_reaction", 0, reaction)
+            if (
+                self._mode_candidate_since is not None
+                and now - self._mode_candidate_since >= 3 * 60
+            ):
+                auto_reaction = {
+                    "sprite": "sassy",
+                    "mood": "smug",
+                    "message": "Three minutes on the job? Fine, switching to open-ended Work Mode. I was not impressed or anything.",
+                }
+                self._change_companion_mode(
+                    "work",
+                    manual_override=False,
+                    sprint_seconds=None,
+                    reaction=auto_reaction,
+                )
+        else:
+            self._mode_candidate_since = None
+            self._coding_hint_shown = False
+
+        if (
+            self._mode == "work"
+            and self._sprint_deadline is None
+            and category in {"entertainment_browsing", "gaming", "idle"}
+        ):
+            self._chill_candidate_since = self._chill_candidate_since or now
+            if now - self._chill_candidate_since >= 10 * 60:
+                self._change_companion_mode(
+                    "chill",
+                    manual_override=False,
+                    sprint_seconds=None,
+                )
+                return
+        else:
+            self._chill_candidate_since = None
+
+        self._update_companion_status()
+
+    def _track_activity_if_due(self, telemetry: ActivitySnapshot, now: float) -> None:
+        if now - self._last_activity_tracking_at < 15.0:
+            return
+        self._last_activity_tracking_at = now
+        self.reaction_worker.submit("track_activity", 0, telemetry)
 
     def _toggle_chat(self) -> None:
         if self.chat_bubble.isVisible() and self.chat_bubble.is_chat_mode:
@@ -531,6 +913,11 @@ class PetApp(QObject):
 
     def _poll_reactive_events(self) -> None:
         telemetry = self.monitor.get_snapshot()
+        now = time.monotonic()
+        self._update_animation_context(telemetry, now)
+        self._update_perching(telemetry)
+        self._track_activity_if_due(telemetry, now)
+        self._update_companion_logic(telemetry, now)
         if self._activity_signature(telemetry) != self._last_activity_signature:
             self._check_activity(telemetry)
         if self._check_late_night_transition():
@@ -567,6 +954,7 @@ class PetApp(QObject):
         now = time.monotonic()
         unread = telemetry.unread_notification_count
         if unread > self._last_unread_count:
+            self.pet_window.sprite.pop_alert()
             if now - self._last_reactive_alert_at.get("notifications", 0.0) >= (
                 self.REACTIVE_ALERT_COOLDOWN_SECONDS
             ):
@@ -590,6 +978,42 @@ class PetApp(QObject):
                     0,
                     (event, telemetry.as_dict()),
                 )
+
+        if (
+            telemetry.battery_percent is not None
+            and telemetry.battery_percent < 20.0
+            and telemetry.is_charging is False
+            and now - self._last_reactive_alert_at.get("low_battery", 0.0)
+            >= self.LOW_BATTERY_ALERT_COOLDOWN_SECONDS
+        ):
+            self._last_reactive_alert_at["low_battery"] = now
+            self.reaction_worker.submit(
+                "hardware",
+                0,
+                ("low_battery", telemetry.as_dict()),
+            )
+
+        idle_or_distracted = telemetry.broad_category in {
+            "idle",
+            "entertainment_browsing",
+            "gaming",
+        }
+        has_excessive_tabs = telemetry.tab_count >= self.TAB_HOARDER_TAB_THRESHOLD
+        has_excessive_browser_memory = (
+            telemetry.browser_memory_mb >= self.TAB_HOARDER_BROWSER_MEMORY_MB
+        )
+        if (
+            idle_or_distracted
+            and (has_excessive_tabs or has_excessive_browser_memory)
+            and now - self._last_reactive_alert_at.get("tab_hoarder", 0.0)
+            >= self.TAB_HOARDER_ALERT_COOLDOWN_SECONDS
+        ):
+            self._last_reactive_alert_at["tab_hoarder"] = now
+            self.reaction_worker.submit(
+                "hardware",
+                0,
+                ("tab_hoarder", telemetry.as_dict()),
+            )
 
     @staticmethod
     def _activity_signature(
@@ -685,16 +1109,6 @@ class PetApp(QObject):
         self.reaction_worker.submit("notification", 0, event)
         return True
 
-    def _handle_notification_status(self, message: str) -> None:
-        print(f"Notification status: {message}", file=sys.stderr)
-        if "enabled" in message.lower():
-            return
-        if not self.chat_bubble.isVisible():
-            self.chat_bubble.show_message(
-                "Notification access is off, but I can still react to your app changes."
-            )
-            self._position_bubble()
-
     @pyqtSlot(int, str, object)
     def _handle_worker_result(self, token: int, kind: str, result: object) -> None:
         if result is None:
@@ -715,6 +1129,12 @@ class PetApp(QObject):
                 return
             print("[PET-DEBUG] Activity reaction generated.", flush=True)
             self._activity_sprite_state = result["sprite"]
+            if (
+                self._mode == "work"
+                and self.monitor.latest_snapshot.activity
+                in {"youtube_video", "pinterest", "social_media", "gaming"}
+            ):
+                self.pet_window.sprite.pop_alert()
             self._show_reaction(result)
             return
         if kind in {
@@ -724,8 +1144,22 @@ class PetApp(QObject):
             "ambient",
             "poke",
             "notification_count",
+            "finish_sprint",
+            "break_reminder",
+            "late_night_care",
+            "daily_recap_stats",
         }:
             print(f"[PET-DEBUG] Generated background reaction: {kind}.", flush=True)
+            if kind == "notification_count":
+                self.pet_window.sprite.pop_alert()
+            if kind == "finish_sprint":
+                self._familiarity.update(
+                    {
+                        "familiarity_level": result.get("_familiarity_level", "new"),
+                        "focus_streak": int(result.get("_focus_streak", "0")),
+                        "days_known": int(result.get("_days_known", "0")),
+                    }
+                )
             if kind in {"ambient", "poke"}:
                 context_signature = result.pop("_context_signature", "")
                 live_signature = repr(
@@ -835,6 +1269,11 @@ class PetApp(QObject):
             return False
 
         key, _ = self._pending_activity_reactions[-1]
+        focus_distraction = (
+            self._mode == "work"
+            and telemetry.activity
+            in {"youtube_video", "pinterest", "social_media", "gaming"}
+        )
         self._pending_activity_reactions.clear()
         self._last_observed_activity = telemetry.activity
         self._last_activity_signature = live_signature
@@ -853,6 +1292,10 @@ class PetApp(QObject):
                 "telemetry": telemetry,
                 "record_switch": self._pending_activity_record_switch,
                 "notifications": tuple(self._pending_activity_notifications),
+                "focus_distraction": focus_distraction,
+                "chill_mode": self._mode == "chill",
+                "goal": self._current_goal,
+                "remaining_seconds": self._remaining_sprint_seconds(),
             },
         )
         self._pending_activity_record_switch = False
@@ -961,6 +1404,7 @@ class PetApp(QObject):
         self._pending_activity_reactions.clear()
         self.activity_debounce_timer.stop()
         snapshot = self.monitor.latest_snapshot
+        self.pet_window.wake()
         started = time.perf_counter()
         reaction = self.brain.poke_reaction(snapshot)
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -972,20 +1416,99 @@ class PetApp(QObject):
         self._show_reaction(reaction, transient=True, immediate=True)
         self.reaction_worker.submit("persist_reaction", 0, reaction)
 
-    def _show_stats(self) -> None:
-        self._reaction_generation += 1
-        self._pending_activity_reactions.clear()
-        self.activity_debounce_timer.stop()
-        started = time.perf_counter()
-        reaction = self.brain.stats_reaction(dict(self._pet_stats))
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        print(
-            f"[PET-DEBUG] Triggered: stats; generated synchronously "
-            f"in {elapsed_ms:.2f}ms.",
-            flush=True,
+    def _pause_auto_perching(self) -> None:
+        self._perch_paused = True
+
+    def _set_perching_enabled(self, enabled: bool) -> None:
+        self._perching_enabled = enabled
+        self.pet_window.set_perching_enabled(enabled)
+        if enabled:
+            self._perch_paused = False
+            self._update_perching(self.monitor.latest_snapshot)
+
+    def _update_animation_context(
+        self,
+        telemetry: ActivitySnapshot,
+        now: float,
+    ) -> None:
+        if telemetry.activity == "idle_desktop":
+            if self._idle_since is None:
+                self._idle_since = now
+        else:
+            self._idle_since = None
+
+        cursor_position = QCursor.pos()
+        if cursor_position != self._last_cursor_position:
+            self._last_cursor_position = cursor_position
+            self._sleepy_wake_until = now + 20.0
+            if self.pet_window.sprite._sleepy_idle:
+                self.pet_window.wake()
+
+        late_night_chill = self._mode == "chill" and telemetry.late_night
+        idle_chill = (
+            self._mode == "chill"
+            and self._idle_since is not None
+            and now - self._idle_since >= 180.0
         )
-        self._show_reaction(reaction, immediate=True)
-        self.reaction_worker.submit("stats", 0, reaction["message"])
+        sleepy_idle = (
+            (late_night_chill or idle_chill)
+            and now >= self._sleepy_wake_until
+        )
+        media_state = telemetry.media_state.casefold()
+        music_playing = (
+            telemetry.activity in {"youtube_music", "spotify"}
+            and media_state == "playing"
+        )
+        stress_warning = (
+            telemetry.ram_percent > 85.0
+            or (
+                telemetry.battery_percent is not None
+                and telemetry.battery_percent < 20.0
+            )
+        )
+        self.pet_window.set_animation_context(
+            telemetry.activity,
+            music_playing,
+            sleepy_idle,
+            stress_warning,
+        )
+
+    def _update_perching(self, telemetry: ActivitySnapshot) -> None:
+        signature = self._activity_signature(telemetry)
+        if self._last_perch_signature is not None and signature != self._last_perch_signature:
+            self._perch_paused = False
+        self._last_perch_signature = signature
+        self.pet_window.ensure_on_screen()
+        if not self._perching_enabled or self._perch_paused:
+            return
+
+        bounds = telemetry.foreground_bounds
+        screen_point = (
+            QPoint((bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2)
+            if bounds is not None
+            else self.pet_window.frameGeometry().center()
+        )
+        screen = QApplication.screenAt(screen_point) or QApplication.primaryScreen()
+        if screen is None:
+            return
+        geometry = screen.geometry()
+        screen_rect = (
+            geometry.left(),
+            geometry.top(),
+            geometry.left() + geometry.width(),
+            geometry.top() + geometry.height(),
+        )
+        target = compute_perch_target(
+            telemetry.activity,
+            bounds,
+            telemetry.taskbar_bounds,
+            screen_rect,
+            self.pet_window.width(),
+            self.pet_window.height(),
+            telemetry.fullscreen,
+        )
+        if target is not None:
+            self.pet_window.glide_to(QPoint(*target))
 
     def _handle_autostart_toggled(self, enabled: bool) -> None:
         try:

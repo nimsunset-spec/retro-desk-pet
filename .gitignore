@@ -4,6 +4,10 @@ __pycache__/
 venv/
 data/*.sqlite3
 data/*.db
+/brain/dataset.jsonl
+/brain/tokenizer.json
+/brain/model.pt
+/brain/tsundere_corpus.jsonl
 build/
 dist/
 *.egg-info/
