@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +35,11 @@ class CustomLines(QObject):
                 json.dumps(self._starter_data(), indent=2) + "\n",
                 encoding="utf-8",
             )
-        self._lines: dict[str, Any] = {"keyword_triggers": [], "extra_reactions": {}}
+        self._lines: dict[str, Any] = {
+            "keyword_triggers": [],
+            "extra_reactions": {},
+            "site_categories": {},
+        }
         self._signature: tuple[int, int] | None = None
         self.reload()
         self._timer = QTimer(self)
@@ -56,6 +61,7 @@ class CustomLines(QObject):
                     "Still coding? Fine, I will keep the bugs company.",
                 ]
             },
+            "site_categories": {},
         }
 
     @staticmethod
@@ -64,9 +70,15 @@ class CustomLines(QObject):
             raise ValueError("Custom lines must be a JSON object.")
         triggers = data.get("keyword_triggers", [])
         reactions = data.get("extra_reactions", {})
-        if not isinstance(triggers, list) or not isinstance(reactions, dict):
+        site_categories = data.get("site_categories", {})
+        if (
+            not isinstance(triggers, list)
+            or not isinstance(reactions, dict)
+            or not isinstance(site_categories, dict)
+        ):
             raise ValueError(
-                "keyword_triggers must be a list and extra_reactions must be an object."
+                "keyword_triggers must be a list; extra_reactions and "
+                "site_categories must be objects."
             )
         normalized_triggers: list[dict[str, list[str]]] = []
         for index, trigger in enumerate(triggers):
@@ -105,9 +117,45 @@ class CustomLines(QObject):
             normalized_reactions[category.strip()] = [
                 " ".join(item.split()) for item in responses
             ]
+        allowed_categories = {
+            "coding",
+            "terminal",
+            "github_work",
+            "ai_chat",
+            "youtube_video",
+            "youtube_music",
+            "streaming_media",
+            "messaging_call",
+            "shopping",
+            "system_tools",
+            "file_explorer",
+            "music",
+            "pinterest",
+            "social_media",
+            "study_work",
+            "creative_work",
+            "web_search",
+            "browsing",
+            "idle_browsing",
+        }
+        normalized_site_categories: dict[str, str] = {}
+        for site, category in site_categories.items():
+            if (
+                not isinstance(site, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9 ._-]{0,78}", site.strip(), re.IGNORECASE)
+                or not isinstance(category, str)
+                or category.strip().casefold() not in allowed_categories
+            ):
+                raise ValueError(
+                    "site_categories must map site keywords to supported activity categories."
+                )
+            normalized_site_categories[" ".join(site.casefold().split())] = (
+                category.strip().casefold()
+            )
         return {
             "keyword_triggers": normalized_triggers,
             "extra_reactions": normalized_reactions,
+            "site_categories": normalized_site_categories,
         }
 
     def reload(self) -> bool:
@@ -130,6 +178,7 @@ class CustomLines(QObject):
         return {
             "keyword_triggers": list(self._lines["keyword_triggers"]),
             "extra_reactions": dict(self._lines["extra_reactions"]),
+            "site_categories": dict(self._lines["site_categories"]),
         }
 
     def _reload_if_changed(self) -> None:

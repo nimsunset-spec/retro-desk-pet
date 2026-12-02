@@ -6,30 +6,33 @@ A tiny, fully offline desktop companion built with Python and PyQt6. The pet flo
 
 - Frameless, transparent, always-on-top sprite window with drag-to-move behavior.
 - Gentle mood-specific sprite animations and click-to-chat access.
+- Head-rub petting with rising pixel hearts, tossed-snack catches, cursor-aware eyes, and occasional idle tea/book props in Chill Mode.
 - Original 64x64 pixel-art states generated locally with Pillow.
 - Right-click and system-tray menus for Feed, Pet, Stats, and Quit.
 - Hidden-by-default typewriter speech bubble with a built-in chat field and timed fade-out.
-- SQLite persistence for name, hunger, energy, happiness, friendship XP, and chat history.
+- SQLite persistence for name, fullness, energy, happiness, friendship XP, care interactions, relationship tier, and chat history.
 - Local CPU, RAM, battery, clock, active-window, and coding-session telemetry.
 - Fast foreground-window switch detection, including window open/focus/close changes; Windows toast notifications are tracked only when the user grants listener access.
+- Dynamic browser and site recognition, including user-defined site categories in `custom_lines.json`.
 - Everyday activity awareness for File Explorer, streaming services, calls and chats, shopping, system tools, study, creative work, and development.
 - Notification history stores normalized app categories and notification IDs, never notification titles or contents.
-- Offline dialogue built from original compositional response templates and a locally trained trigram scorer; it does not load PyTorch or download a language model at runtime.
-- App mentions and detected app/window changes use their matching activity-specific response pools; uncertain chat input gets a clarification instead of an unrelated intent guess.
+- Offline dialogue built from original compositional response templates and a locally trained interpolated four-gram scorer plus word/character TF-IDF intent classifier; it does not load PyTorch or download a language model at runtime.
+- App mentions and detected app/window changes use matching activity-specific response pools; uncertain chat input receives an in-character, activity-aware reply.
 - Intent-aware emotional dialogue with supportive, playful, sleepy, and sarcastic tones plus anti-repeat response history.
 - Periodic, rate-limited proactive alerts for system and pet status.
 - Chat quick-tools for safe arithmetic and natural-language countdown reminders.
 - Compact tray quick controls, editable/reloadable local custom reactions, and optional synthesized 8-bit sound effects.
 - Optional **Start with Windows** setting in the pet's right-click menu.
+- Optional **Ghost Mode (Full-Screen Stealth)** fades the pet during full-screen apps and pauses ambient remarks.
 - A calm **Work Mode / Chill Mode** switch with a 25-minute focus sprint, an open-ended focus option, and gentle distraction callouts only during Work Mode.
 - A one-line current goal and sprint timer, persistent daily work/entertainment/game/idle summaries, and an on-demand end-of-day recap.
-- Multi-day familiarity that grows from active days and completed focus sprints rather than points or rewards.
+- Four persistent bond tiers (Stranger to Trusted) earned through active days, completed focus sprints, and care; daily greetings and multi-day comeback reactions make the relationship feel continuous.
 
 ## Privacy and offline operation
 
-The application makes no API calls and downloads no language model. Dialogue scoring is trained locally from `brain/dataset.json` and optional generated dialogue. Conversations and pet stats remain in a local SQLite database on the user's device.
+The application makes no API calls and downloads no language model. Dialogue scoring and the TF-IDF intent model are trained locally from `brain/dataset.json` and the generated corpus. Conversations and pet stats remain in a local SQLite database on the user's device.
 
-The expanded original dialogue corpus can be regenerated with `python brain\generate_dataset.py`; it emits at least 30,000 contextual examples. Custom reactions are stored in `%APPDATA%\RetroDeskPet\custom_lines.json` on Windows and reload automatically. Sound effects are synthesized in memory and can be muted from **Settings**.
+The expanded original dialogue corpus can be regenerated with `python brain\generate_dataset.py`; it emits at least 60,000 contextual examples to `brain\dataset.jsonl`. Run `python brain\train.py` to regenerate the four-gram scorer and offline intent model. Custom reactions and optional `site_categories` rules are stored in `%APPDATA%\RetroDeskPet\custom_lines.json` on Windows and reload automatically. Sound effects are synthesized in memory and can be muted from **Settings**.
 
 ## Setup
 
@@ -96,6 +99,7 @@ brain/dataset.json      Intent examples, response pools, and alert templates
 brain/train.py          Local trigram scorer training
 brain/generate_dataset.py  Optional expanded dialogue corpus generator
 brain/engine.py         Activity-aware dialogue selection and response generation
+brain/intent.py         Offline word- and character-TF-IDF conversational intent model
 assets/generate_sprites.py  Local transparent pixel-art sprite generation
 ```
 

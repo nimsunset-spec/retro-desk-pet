@@ -26,17 +26,29 @@ ACTIVITY_DISPLAY_NAMES = {
     "messaging_call": "messaging/calls",
     "system_tools": "system tools",
     "zen_browser": "Zen Browser",
+    "zen": "Zen Browser",
     "helium": "Helium",
     "web_search": "web searching",
     "idle_browsing": "your browser",
+    "youtube": "YouTube",
+    "github": "GitHub",
     "arc": "Arc",
     "tor_browser": "Tor Browser",
+    "tor": "Tor Browser",
     "waterfox": "Waterfox",
     "floorp": "Floorp",
     "brave": "Brave",
     "opera": "Opera",
     "vivaldi": "Vivaldi",
+    "chrome": "Chrome",
+    "chromium": "Chromium",
+    "msedge": "Microsoft Edge",
+    "edge": "Microsoft Edge",
+    "firefox": "Firefox",
     "spotify": "Spotify",
+    "code": "Visual Studio Code",
+    "vs code": "VS Code",
+    "explorer": "File Explorer",
     "spotify_browsing": "Spotify",
     "coding": "coding",
     "gaming": "gaming",
@@ -57,8 +69,14 @@ GENERIC_TRACK_NAMES = frozenset(
 
 def humanize_activity_name(value: str) -> str:
     """Convert a stored activity category into a recap-friendly label."""
-    normalized = " ".join(value.casefold().split())
-    return ACTIVITY_DISPLAY_NAMES.get(normalized, value)
+    normalized = re.sub(r"\.exe$", "", " ".join(value.casefold().split()))
+    if normalized in ACTIVITY_DISPLAY_NAMES:
+        return ACTIVITY_DISPLAY_NAMES[normalized]
+    return " ".join(
+        word.capitalize()
+        for word in re.split(r"[_\s.-]+", re.sub(r"\.exe$", "", value.strip(), flags=re.IGNORECASE))
+        if word
+    ) or "the foreground app"
 
 
 def is_generic_track_name(value: str) -> bool:
@@ -72,16 +90,17 @@ class PetMemory:
     """Persist pet state and apply elapsed-time stat decay."""
 
     _DECAY_PER_HOUR = {
-        "hunger": 2.0,
+        "hunger": -2.0,
         "energy": -1.5,
         "happiness": -1.0,
     }
     _ACTION_CHANGES = {
-        "feed": (-25.0, 2.0, 5.0, 3),
+        "feed": (25.0, 2.0, 5.0, 3),
         "pet": (0.0, 0.0, 12.0, 5),
-        "play": (5.0, -12.0, 18.0, 8),
+        "head_rub": (0.0, 0.0, 12.0, 5),
+        "play": (-5.0, -12.0, 18.0, 8),
     }
-    _SCHEMA_VERSION = 6
+    _SCHEMA_VERSION = 7
 
     def __init__(self, database_path: str | Path | None = None, pet_name: str = "Pixel") -> None:
         migrate_legacy_database = database_path is None
@@ -135,11 +154,22 @@ class PetMemory:
     def _initialize(self, pet_name: str) -> None:
         with self._connection() as connection:
             connection.execute("PRAGMA journal_mode = WAL")
+            previous_version = int(
+                connection.execute("PRAGMA user_version").fetchone()[0]
+            )
+            had_pet_stats = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pet_stats'"
+            ).fetchone() is not None
+            had_hunger_column = (
+                "hunger" in self._table_columns(connection, "pet_stats")
+                if had_pet_stats
+                else False
+            )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS pet_stats (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     name TEXT NOT NULL,
-                    hunger REAL NOT NULL DEFAULT 20 CHECK (hunger BETWEEN 0 AND 100),
+                    hunger REAL NOT NULL DEFAULT 80 CHECK (hunger BETWEEN 0 AND 100),
                     energy REAL NOT NULL DEFAULT 80 CHECK (energy BETWEEN 0 AND 100),
                     happiness REAL NOT NULL DEFAULT 80 CHECK (happiness BETWEEN 0 AND 100),
                     friendship_xp INTEGER NOT NULL DEFAULT 0 CHECK (friendship_xp >= 0),
@@ -250,12 +280,26 @@ class PetMemory:
                     ended_at REAL
                 )"""
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS care_interactions (
+                    day TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    count INTEGER NOT NULL DEFAULT 0 CHECK (count >= 0),
+                    PRIMARY KEY (day, action)
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS launch_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    last_launch_day TEXT NOT NULL
+                )"""
+            )
             self._ensure_columns(
                 connection,
                 "pet_stats",
                 {
                     "name": "TEXT NOT NULL DEFAULT 'Pixel'",
-                    "hunger": "REAL NOT NULL DEFAULT 20",
+                    "hunger": "REAL NOT NULL DEFAULT 80",
                     "energy": "REAL NOT NULL DEFAULT 80",
                     "happiness": "REAL NOT NULL DEFAULT 80",
                     "friendship_xp": "INTEGER NOT NULL DEFAULT 0",
@@ -294,6 +338,11 @@ class PetMemory:
                     "The pet_stats table is missing its required id column; "
                     "the existing database was left unchanged."
                 )
+            if had_pet_stats and had_hunger_column and previous_version < 7:
+                connection.execute(
+                    "UPDATE pet_stats SET hunger = 100.0 - hunger "
+                    "WHERE id = 1"
+                )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spoken_lines_timestamp "
                 "ON spoken_lines(timestamp DESC)"
@@ -314,7 +363,7 @@ class PetMemory:
                 """
                 INSERT OR IGNORE INTO pet_stats
                     (id, name, hunger, energy, happiness, friendship_xp, last_updated)
-                VALUES (1, ?, 20, 80, 80, 0, ?)
+                VALUES (1, ?, 80, 80, 80, 0, ?)
                 """,
                 (pet_name.strip() or "Pixel", time.time()),
             )
@@ -337,6 +386,8 @@ class PetMemory:
             "activity_clock",
             "companion_state",
             "focus_sprints",
+            "care_interactions",
+            "launch_state",
         }:
             raise ValueError(f"Unsupported migration table: {table}")
         return {
@@ -432,7 +483,46 @@ class PetMemory:
                     xp,
                 ),
             )
+            care_action = "pet" if action == "head_rub" else action
+            if care_action in {"feed", "pet"}:
+                day = datetime.fromtimestamp(now).date().isoformat()
+                connection.execute(
+                    """
+                    INSERT INTO care_interactions(day, action, count)
+                    VALUES (?, ?, 1)
+                    ON CONFLICT(day, action) DO UPDATE SET count = count + 1
+                    """,
+                    (day, care_action),
+                )
         return self.get_stats()
+
+    def record_launch_ritual(self, timestamp: float | None = None) -> dict[str, Any]:
+        """Return a once-per-day greeting or multi-day comeback, if due."""
+        now = time.time() if timestamp is None else float(timestamp)
+        launch_day = datetime.fromtimestamp(now).date()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT last_launch_day FROM launch_state WHERE id = 1"
+            ).fetchone()
+            previous_day = (
+                date.fromisoformat(str(row["last_launch_day"]))
+                if row is not None
+                else None
+            )
+            connection.execute(
+                """
+                INSERT INTO launch_state(id, last_launch_day) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET last_launch_day = excluded.last_launch_day
+                """,
+                (launch_day.isoformat(),),
+            )
+        if previous_day == launch_day:
+            return {"kind": "", "days_absent": 0}
+        days_absent = (launch_day - previous_day).days if previous_day else 0
+        return {
+            "kind": "comeback" if days_absent >= 2 else "daily_greeting",
+            "days_absent": days_absent,
+        }
 
     def preview_action(
         self,
@@ -1013,6 +1103,9 @@ class PetMemory:
             sprint_row = connection.execute(
                 "SELECT COUNT(*) AS count FROM focus_sprints WHERE completed = 1"
             ).fetchone()
+            care_row = connection.execute(
+                "SELECT COALESCE(SUM(count), 0) AS count FROM care_interactions"
+            ).fetchone()
         active_days = {
             date.fromisoformat(str(row["day"]))
             for row in rows
@@ -1029,6 +1122,24 @@ class PetMemory:
             focus_streak += 1
             check_day -= timedelta(days=1)
         completed_sprints = int(sprint_row["count"]) if sprint_row else 0
+        care_interactions = int(care_row["count"]) if care_row else 0
+        active_day_count = len(active_days)
+        if (
+            active_day_count >= 10
+            and completed_sprints >= 5
+            and care_interactions >= 20
+        ):
+            bond_tier = "Trusted"
+        elif (
+            active_day_count >= 5
+            and completed_sprints >= 2
+            and care_interactions >= 10
+        ):
+            bond_tier = "Tsundere Partner"
+        elif active_day_count >= 2 and care_interactions >= 3:
+            bond_tier = "Acquaintance"
+        else:
+            bond_tier = "Stranger"
         if len(active_days) >= 10 and completed_sprints >= 5:
             level = "trusted"
         elif len(active_days) >= 3 or completed_sprints >= 2:
@@ -1043,6 +1154,8 @@ class PetMemory:
             "active_days": len(active_days),
             "focus_streak": focus_streak,
             "completed_focus_sprints": completed_sprints,
+            "care_interactions": care_interactions,
+            "bond_tier": bond_tier,
         }
 
     def activity_time_summary(self, limit: int = 10) -> list[dict[str, Any]]:

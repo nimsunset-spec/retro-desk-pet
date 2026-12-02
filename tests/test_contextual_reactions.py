@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PyQt6.QtCore import QObject
 
-from brain.engine import BrainEngine, UNKNOWN_RESPONSE
+from brain.engine import BrainEngine
 from core.memory import PetMemory
 from core.sensors import ActivitySnapshot, SystemMonitor, WindowsNotificationListener
 from main import PetApp, ReactionWorker
@@ -215,7 +215,8 @@ class ContextualReactionTests(unittest.TestCase):
     def test_window_change_callback_uses_cached_snapshot_only(self) -> None:
         app = PetApp.__new__(PetApp)
         QObject.__init__(app)
-        snapshot = Mock()
+        snapshot = Mock(fullscreen=False)
+        app.pet_window = Mock()
         app.monitor = Mock()
         app.monitor.get_snapshot.return_value = snapshot
         app._activity_signature = Mock(return_value=("changed",))
@@ -1286,7 +1287,9 @@ class ContextualReactionTests(unittest.TestCase):
     def test_unrecognized_text_does_not_get_a_random_intent_response(self) -> None:
         result = self.brain.respond("asdf qwerty blorp")
         self.assertEqual(result["intent"], "unknown")
-        self.assertEqual(result["response"], UNKNOWN_RESPONSE)
+        self.assertTrue(result["response"])
+        self.assertNotIn("I am not sure what you mean yet", result["response"])
+        self.assertNotIn("try asking about my stats", result["response"].casefold())
 
     def test_notification_reaction_names_the_app_without_notification_contents(self) -> None:
         reaction = self.brain.notification_reaction("Mail")

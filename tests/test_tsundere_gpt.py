@@ -102,7 +102,7 @@ class TsundereEngineTests(unittest.TestCase):
 
     def test_corpus_generator_covers_all_categories_and_moods(self) -> None:
         examples = list(iter_examples())
-        self.assertEqual(len(examples), 35_000)
+        self.assertEqual(len(examples), 45_000)
         self.assertEqual(set(SCENARIOS), set(ACTIVITIES))
         activities = {
             activity
@@ -250,7 +250,7 @@ class TsundereEngineTests(unittest.TestCase):
         self.assertNotIn("dummy", chill["message"].casefold())
         self.assertNotIn("warn", chill["message"].casefold())
 
-    def test_train_builds_a_small_json_trigram_model(self) -> None:
+    def test_train_builds_a_small_json_interpolated_ngram_model(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             output = root / "tsundere_corpus.jsonl"
@@ -264,8 +264,9 @@ class TsundereEngineTests(unittest.TestCase):
             model_size = model_path.stat().st_size
 
         self.assertEqual(result_path, model_path)
-        self.assertEqual(model["version"], 1)
+        self.assertEqual(model["version"], 2)
         self.assertTrue(model["trigrams"])
+        self.assertTrue(model["fourgrams"])
         self.assertLess(model_size, 2_000_000)
 
     def test_context_reactions_are_grounded_grammatical_and_non_repeating(self) -> None:

@@ -18,17 +18,25 @@ from brain.dialogue import (
     ACTIVITY_FOLLOW_UPS,
     ACTIVITY_OBSERVATIONS,
     AI_CHAT_DIALOGUE,
+    CHAT_INTENT_DIALOGUE,
+    CARE_DIALOGUE,
+    COMPOUND_REACTIONS,
     ACTIVITIES,
     FOCUS_PRAISE,
     GOAL_COMPLETE_DIALOGUE,
+    LATE_NIGHT_CHAT_DIALOGUE,
     MOODS,
     SPECIAL_DIALOGUE,
+    SESSION_ARC_REACTIONS,
+    TRUSTED_CHAT_DIALOGUE,
+    UNKNOWN_CHAT_DIALOGUE,
     _FOLLOW_UP_NOUNS,
     compose_candidates,
     safe_format,
 )
+from brain.intent import INTENT_EXAMPLES
 
-DEFAULT_OUTPUT = ROOT / "tsundere_corpus.jsonl"
+DEFAULT_OUTPUT = ROOT / "dataset.jsonl"
 
 
 def _limit_training_line(
@@ -248,17 +256,18 @@ SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
 }
 
 
-def iter_examples(example_count: int = 35_000) -> Iterator[dict[str, str]]:
+def iter_examples(example_count: int = 45_000) -> Iterator[dict[str, str]]:
     """Yield context/response pairs spanning every activity, mood, and clause set."""
     minimum = len(ACTIVITIES) * len(MOODS)
     if example_count < minimum:
         raise ValueError(f"example_count must be at least {minimum}.")
-    pattern_count = 75
+    pattern_count = 160
     maximum = minimum * pattern_count * min(len(entities) for entities in SCENARIOS.values())
     if example_count > maximum:
         raise ValueError(f"At most {maximum:,} unique response patterns are defined.")
 
     cycle_length = minimum * pattern_count
+    candidate_cache: dict[tuple[str, str, int, str, str, str, str], tuple[str, ...]] = {}
     for index in count():
         if index >= example_count:
             return
@@ -268,19 +277,40 @@ def iter_examples(example_count: int = 35_000) -> Iterator[dict[str, str]]:
         pattern_index = (index // minimum) % pattern_count
         entity_index = (index // cycle_length) % len(SCENARIOS[activity])
         values = dict(SCENARIOS[activity][entity_index])
-        values["time_of_day"] = ("morning", "afternoon", "late_night")[
+        values["time_of_day"] = ("morning", "afternoon", "evening", "late_night")[
             pattern_index % 3
         ]
         values["familiarity_level"] = (
             "new" if pattern_index % 2 == 0 else "trusted"
         )
-        candidates = compose_candidates(activity, values, mood)
+        values["bond_tier"] = (
+            "Stranger",
+            "Acquaintance",
+            "Tsundere Partner",
+            "Trusted",
+        )[pattern_index % 4]
+        values["hunger_state"] = "hungry" if pattern_index % 5 == 0 else "sated"
+        candidate_key = (
+            activity,
+            mood,
+            entity_index,
+            values["time_of_day"],
+            values["familiarity_level"],
+            values["bond_tier"],
+            values["hunger_state"],
+        )
+        if candidate_key not in candidate_cache:
+            candidate_cache[candidate_key] = tuple(
+                compose_candidates(activity, values, mood)
+            )
+        candidates = candidate_cache[candidate_key]
         response = candidates[pattern_index % len(candidates)]
         context = (
             f"<ctx>activity={activity}|title={values.get('title', '')}|"
             f"artist={values.get('artist', '')}|app={values.get('app', '')}|"
             f"mood={mood}|ram_gb={values.get('ram_gb', '')}|"
             f"time={values['time_of_day']}|familiarity={values['familiarity_level']}|"
+            f"bond={values['bond_tier']}|hunger={values['hunger_state']}|"
             f"unread_count={values.get('unread_count', 0)}</ctx>"
         )
         yield {
@@ -442,11 +472,130 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
                 "response": response,
                 "text": f"{context}<pet>{response}</pet>",
             }
+    for kind, templates in CHAT_INTENT_DIALOGUE.items():
+        for index, template in enumerate(templates):
+            values = {"activity": ("coding", "watching a video", "studying")[index % 3]}
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=direct_chat|intent={kind}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind, templates in CARE_DIALOGUE.items():
+        values = {"days": 3}
+        for index, template in enumerate(templates):
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=care|kind={kind}|bond_tier="
+                f"{('Stranger', 'Acquaintance', 'Tsundere Partner', 'Trusted')[index % 4]}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for intent, templates in TRUSTED_CHAT_DIALOGUE.items():
+        for index, template in enumerate(templates):
+            values = {"activity": ("coding", "watching a video")[index % 2]}
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=direct_chat|intent={intent}|bond_tier=Trusted|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for intent, phrases in INTENT_EXAMPLES.items():
+        templates = CHAT_INTENT_DIALOGUE.get(intent, CHAT_INTENT_DIALOGUE["general_chat"])
+        for index, phrase in enumerate(phrases):
+            response = _limit_training_line(
+                safe_format(
+                    templates[index % len(templates)],
+                    {"activity": ("coding", "watching a video", "studying")[index % 3]},
+                )
+            )
+            context = f"<ctx>activity=direct_chat|intent={intent}|utterance={phrase}</ctx>"
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind, templates in LATE_NIGHT_CHAT_DIALOGUE.items():
+        for index, template in enumerate(templates):
+            values = {"hour": 1 + index, "activity": "coding"}
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=direct_chat|intent={kind}|time=late_night|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind, templates in COMPOUND_REACTIONS.items():
+        values = {
+            "previous": "coding",
+            "current": "YouTube",
+            "duration": 60,
+            "hour": 1,
+            "ram_percent": 91,
+            "ram_display": "8.0 GB",
+            "app": "Chrome",
+            "battery": 14,
+        }
+        for index, template in enumerate(templates):
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=compound|intent={kind}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind, templates in SESSION_ARC_REACTIONS.items():
+        for index, template in enumerate(templates):
+            values = {
+                "apps": "YouTube, Pinterest, and the browser",
+                "activity": "coding",
+            }
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=session_arc|intent={kind}|"
+                f"mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+    for kind, templates in UNKNOWN_CHAT_DIALOGUE.items():
+        for index, template in enumerate(templates):
+            values = {"activity": "watching a video"}
+            response = _limit_training_line(safe_format(template, values))
+            context = (
+                f"<ctx>activity=direct_chat|intent=unknown|"
+                f"fallback={kind}|mood={MOODS[index % len(MOODS)]}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
 
 
 def write_dataset(
     output_path: str | Path = DEFAULT_OUTPUT,
-    example_count: int = 35_000,
+    example_count: int = 60_000,
 ) -> int:
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -469,7 +618,7 @@ def write_dataset(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--count", type=int, default=35_000)
+    parser.add_argument("--count", type=int, default=60_000)
     args = parser.parse_args()
     generated = write_dataset(args.output, args.count)
     print(f"Wrote {generated:,} original local examples to {args.output}")

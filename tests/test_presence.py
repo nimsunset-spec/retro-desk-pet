@@ -329,6 +329,7 @@ class PresenceFeatureTests(unittest.TestCase):
                     "Reset Position",
                     "Edit Custom Lines...",
                     "Sound Effects",
+                    "Ghost Mode (Full-Screen Stealth)",
                 ],
             )
         finally:

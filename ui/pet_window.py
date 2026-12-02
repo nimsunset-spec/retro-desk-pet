@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import sys
 import time
 from pathlib import Path
@@ -89,12 +90,24 @@ class AnimatedSprite(QLabel):
         self._music_playing = False
         self._sleepy_idle = False
         self._stress_warning = False
+        self._chill_mode = False
         self._startled = False
         self._landing_until = 0.0
         self._dodge_until = 0.0
+        self._head_rub_until = 0.0
+        self._snack_started_at = 0.0
+        self._snack_catch_until = 0.0
+        self._last_cursor_position = QCursor.pos()
+        self._last_interaction_at = time.monotonic()
+        self._next_micro_prop_at = self._last_interaction_at + 180.0
+        self._micro_prop = ""
+        self._micro_prop_until = 0.0
         self._frame_timer = QTimer(self)
         self._frame_timer.setInterval(100)
         self._frame_timer.timeout.connect(self._advance_frame)
+        self._micro_prop_timer = QTimer(self)
+        self._micro_prop_timer.setInterval(1000)
+        self._micro_prop_timer.timeout.connect(self._update_micro_prop)
 
     def set_state(self, state: str, pixmap: QPixmap) -> None:
         self._state = state
@@ -111,12 +124,50 @@ class AnimatedSprite(QLabel):
         music_playing: bool,
         sleepy_idle: bool,
         stress_warning: bool,
+        chill_mode: bool = False,
     ) -> None:
         self._activity = activity
         self._music_playing = music_playing
         self._sleepy_idle = sleepy_idle
         self._stress_warning = stress_warning
+        self._chill_mode = chill_mode
+        if not chill_mode:
+            self._micro_prop = ""
         self.update()
+
+    def start_head_rub(self) -> None:
+        self._head_rub_until = time.monotonic() + 1.4
+        self._landing_until = time.monotonic() + 0.35
+        self.update()
+
+    def start_snack_animation(self) -> None:
+        self._snack_started_at = time.monotonic()
+        self._snack_catch_until = 0.0
+        self.update()
+
+    def _update_micro_prop(self) -> None:
+        now = time.monotonic()
+        cursor = QCursor.pos()
+        if cursor != self._last_cursor_position:
+            self._last_cursor_position = cursor
+            self._last_interaction_at = now
+            self._micro_prop = ""
+            self._next_micro_prop_at = now + 180.0
+        if not self._chill_mode:
+            self._micro_prop = ""
+            return
+        if self._micro_prop and now >= self._micro_prop_until:
+            self._micro_prop = ""
+        if (
+            not self._micro_prop
+            and now >= self._next_micro_prop_at
+            and now - self._last_interaction_at >= 180.0
+        ):
+            self._micro_prop = random.choice(("tea", "book"))
+            self._micro_prop_until = now + 6.0
+            self._next_micro_prop_at = now + random.uniform(180.0, 360.0)
+        if self._micro_prop:
+            self.update()
 
     def pop_alert(self, duration_ms: int = 550) -> None:
         self._startled = True
@@ -164,10 +215,15 @@ class AnimatedSprite(QLabel):
 
     def _advance_frame(self) -> None:
         self._phase = (self._phase + 0.18) % (2 * math.pi)
+        now = time.monotonic()
         if self._landing_until and time.monotonic() >= self._landing_until:
             self._landing_until = 0.0
         if self._dodge_until and time.monotonic() >= self._dodge_until:
             self._dodge_until = 0.0
+        if self._snack_started_at and now - self._snack_started_at >= 0.78:
+            self._snack_started_at = 0.0
+            self._snack_catch_until = now + 0.35
+            self._landing_until = self._snack_catch_until
         self.update()
 
     def paintEvent(self, event: object) -> None:
@@ -204,6 +260,9 @@ class AnimatedSprite(QLabel):
             angle += math.sin(phase * 1.2) * 1.5
         elif self._mood in {"secretly_caring", "sleepy"}:
             scale += math.sin(phase * 0.55) * 0.01
+        if self._head_rub_until > time.monotonic() or self._snack_catch_until > time.monotonic():
+            scale_x += 0.07
+            scale_y -= 0.09
 
         if self._music_playing:
             pulse = math.sin(phase * 2.0)
@@ -235,6 +294,16 @@ class AnimatedSprite(QLabel):
         painter.scale(scale_x, scale_y)
         painter.drawPixmap(-pixmap.width() // 2, -pixmap.height() // 2, pixmap)
         painter.resetTransform()
+        cursor = self.mapFromGlobal(QCursor.pos())
+        if self._chill_mode and self.rect().contains(cursor):
+            gaze = max(-1, min(1, round((cursor.x() - self.width() / 2) / 18)))
+            if self._mood in {"annoyed", "judging", "hungry_cranky"}:
+                gaze *= -1
+            pupil_color = QColor("#fff6d8")
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(pupil_color)
+            painter.drawRect(22 + gaze, 29, 2, 2)
+            painter.drawRect(42 + gaze, 29, 2, 2)
         if self._music_playing:
             bob = int((phase * 7) % 8)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, False)
@@ -268,6 +337,39 @@ class AnimatedSprite(QLabel):
                 self._HEART_PIXELS,
                 "#ff78a6",
             )
+        if self._head_rub_until > time.monotonic():
+            lift = int((time.monotonic() * 14) % 12)
+            self._draw_pixel_icon(painter, 3, max(2, 19 - lift), self._HEART_PIXELS, "#ff78a6")
+            self._draw_pixel_icon(painter, 48, max(4, 17 - (lift + 5) % 12), self._HEART_PIXELS, "#ff78a6")
+        if self._snack_started_at:
+            progress = min(1.0, (time.monotonic() - self._snack_started_at) / 0.78)
+            snack_y = int(-18 + progress * 50)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e5484d"))
+            painter.drawRect(29, snack_y + 3, 7, 7)
+            painter.drawRect(27, snack_y + 5, 11, 4)
+            painter.setBrush(QColor("#46a96c"))
+            painter.drawRect(30, snack_y + 1, 2, 3)
+            painter.drawRect(34, snack_y + 1, 2, 3)
+            painter.setBrush(QColor("#fff6d8"))
+            painter.drawRect(31, snack_y + 5, 1, 1)
+            painter.drawRect(34, snack_y + 7, 1, 1)
+        if self._micro_prop == "tea":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#fff6d8"))
+            painter.drawRect(50, 42, 8, 6)
+            painter.setBrush(QColor("#ad4b9b"))
+            painter.drawRect(51, 43, 6, 3)
+            painter.drawRect(58, 43, 2, 3)
+            painter.setBrush(QColor("#8c5a3c"))
+            painter.drawRect(52, 48, 6, 1)
+        elif self._micro_prop == "book":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#e77f55"))
+            painter.drawRect(49, 41, 10, 8)
+            painter.setBrush(QColor("#fff6d8"))
+            painter.drawRect(50, 42, 4, 6)
+            painter.drawRect(55, 42, 3, 6)
         if self._startled:
             self._draw_pixel_icon(
                 painter,
@@ -310,6 +412,7 @@ class PetWindow(QWidget):
     reset_position_requested = pyqtSignal()
     custom_lines_requested = pyqtSignal()
     sound_effects_requested = pyqtSignal(bool)
+    ghost_mode_requested = pyqtSignal(bool)
     MOOD_STATES = {
         "annoyed": "sassy",
         "flustered": "happy",
@@ -318,6 +421,7 @@ class PetWindow(QWidget):
         "bored": "idle",
         "smug": "sassy",
         "sleepy": "sleepy",
+        "hungry_cranky": "hungry",
     }
 
     def __init__(self, pet_name: str = "Pixel") -> None:
@@ -332,7 +436,16 @@ class PetWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._press_position: QPoint | None = None
         self._dragged = False
+        self.setMouseTracking(True)
+        self._rub_last_x: int | None = None
+        self._rub_direction = 0
+        self._rub_reversals = 0
+        self._rub_started_at = 0.0
+        self._last_head_rub_at = 0.0
         self._mood = "bored"
+        self._ghost_mode_enabled = True
+        self._fullscreen_active = False
+        self._opacity_target = 1.0
         self._sprite_pixmaps = self._load_sprites()
 
         layout = QHBoxLayout(self)
@@ -371,6 +484,10 @@ class PetWindow(QWidget):
         self._mode_action: QAction | None = None
         self._perching_action: QAction | None = None
         self._sound_effects_action: QAction | None = None
+        self._ghost_mode_action: QAction | None = None
+        self._opacity_animation = QPropertyAnimation(self, b"windowOpacity", self)
+        self._opacity_animation.setDuration(300)
+        self._opacity_animation.setEasingCurve(QEasingCurve.Type.InOutCubic)
         self._perching_enabled = False
         self._recent_pokes: list[float] = []
         self._pending_perch_position: QPoint | None = None
@@ -426,8 +543,15 @@ class PetWindow(QWidget):
         music_playing: bool,
         sleepy_idle: bool,
         stress_warning: bool,
+        chill_mode: bool = False,
     ) -> None:
-        self.sprite.set_context(activity, music_playing, sleepy_idle, stress_warning)
+        self.sprite.set_context(
+            activity,
+            music_playing,
+            sleepy_idle,
+            stress_warning,
+            chill_mode,
+        )
 
     @property
     def perching_enabled(self) -> bool:
@@ -583,6 +707,11 @@ class PetWindow(QWidget):
         sound_effects.setChecked(True)
         sound_effects.toggled.connect(self.sound_effects_requested.emit)
         self._sound_effects_action = sound_effects
+        ghost_mode = QAction("Ghost Mode (Full-Screen Stealth)", menu)
+        ghost_mode.setCheckable(True)
+        ghost_mode.setChecked(self._ghost_mode_enabled)
+        ghost_mode.toggled.connect(self.ghost_mode_requested.emit)
+        self._ghost_mode_action = ghost_mode
         autostart = QAction("Start with Windows", menu)
         autostart.setCheckable(True)
         try:
@@ -621,6 +750,7 @@ class PetWindow(QWidget):
         settings.addAction(reset_position)
         settings.addAction(edit_custom_lines)
         settings.addAction(sound_effects)
+        settings.addAction(ghost_mode)
         menu.addSeparator()
         menu.addAction(quit_action)
         self._mode_action = mode
@@ -629,6 +759,27 @@ class PetWindow(QWidget):
     def set_sound_effects_enabled(self, enabled: bool) -> None:
         if self._sound_effects_action is not None:
             self._sound_effects_action.setChecked(bool(enabled))
+
+    def set_ghost_mode_enabled(self, enabled: bool) -> None:
+        self._ghost_mode_enabled = bool(enabled)
+        if self._ghost_mode_action is not None:
+            previous = self._ghost_mode_action.blockSignals(True)
+            self._ghost_mode_action.setChecked(self._ghost_mode_enabled)
+            self._ghost_mode_action.blockSignals(previous)
+        self.set_fullscreen_stealth(self._fullscreen_active)
+
+    def set_fullscreen_stealth(self, active: bool) -> None:
+        self._fullscreen_active = bool(active)
+        target_opacity = (
+            0.25 if self._ghost_mode_enabled and self._fullscreen_active else 1.0
+        )
+        if target_opacity == self._opacity_target:
+            return
+        self._opacity_target = target_opacity
+        self._opacity_animation.stop()
+        self._opacity_animation.setStartValue(self.windowOpacity())
+        self._opacity_animation.setEndValue(target_opacity)
+        self._opacity_animation.start()
 
     def _request_goal(self) -> None:
         self.goal_requested.emit()
@@ -708,6 +859,11 @@ class PetWindow(QWidget):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: object) -> None:
+        if (
+            self._drag_offset is None
+            and event.buttons() == Qt.MouseButton.NoButton
+        ):
+            self._track_head_rub(event.position().toPoint())
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             current_position = event.globalPosition().toPoint()
             if (
@@ -727,6 +883,38 @@ class PetWindow(QWidget):
             event.accept()
             return
         super().mouseMoveEvent(event)
+
+    def _track_head_rub(self, position: QPoint) -> None:
+        head_region = self.sprite.geometry().adjusted(13, 3, -13, -31)
+        if not head_region.contains(position):
+            self._rub_last_x = None
+            self._rub_direction = 0
+            self._rub_reversals = 0
+            return
+        x_position = position.x()
+        if self._rub_last_x is None:
+            self._rub_last_x = x_position
+            self._rub_started_at = time.monotonic()
+            return
+        delta = x_position - self._rub_last_x
+        self._rub_last_x = x_position
+        if time.monotonic() - self._rub_started_at > 1.8:
+            self._rub_direction = 0
+            self._rub_reversals = 0
+            self._rub_started_at = time.monotonic()
+        direction = 1 if delta >= 2 else -1 if delta <= -2 else 0
+        if direction and self._rub_direction and direction != self._rub_direction:
+            self._rub_reversals += 1
+        if direction:
+            self._rub_direction = direction
+        if (
+            self._rub_reversals >= 2
+            and time.monotonic() - self._last_head_rub_at >= 15.0
+        ):
+            self._last_head_rub_at = time.monotonic()
+            self._rub_reversals = 0
+            self.sprite.start_head_rub()
+            self.action_requested.emit("head_rub")
 
     def mouseReleaseEvent(self, event: object) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -758,10 +946,12 @@ class PetWindow(QWidget):
 
     def showEvent(self, event: object) -> None:
         self.sprite._frame_timer.start()
+        self.sprite._micro_prop_timer.start()
         super().showEvent(event)
 
     def hideEvent(self, event: object) -> None:
         self.sprite._frame_timer.stop()
+        self.sprite._micro_prop_timer.stop()
         super().hideEvent(event)
 
     def closeEvent(self, event: object) -> None:

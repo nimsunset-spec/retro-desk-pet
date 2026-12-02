@@ -1,4 +1,4 @@
-"""Fit the small trigram response scorer from the bundled offline corpus."""
+"""Fit the small interpolated four-gram response scorer from local dialogue."""
 
 from __future__ import annotations
 
@@ -13,10 +13,11 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT.parent))
 
 from brain.dialogue import ACTIVITIES, MOODS, compose_candidates
+from brain.intent import train_intent_model
 from brain.markov import collect_dataset_texts, write_ngram_model
 
 DATASET_PATH = ROOT / "dataset.json"
-CORPUS_PATH = ROOT / "tsundere_corpus.jsonl"
+CORPUS_PATH = ROOT / "dataset.jsonl"
 MODEL_PATH = ROOT / "ngram_model.json"
 
 
@@ -54,30 +55,40 @@ def train(
     corpus_path: str | Path = CORPUS_PATH,
     model_path: str | Path = MODEL_PATH,
 ) -> Path:
-    """Train and save the local trigram scorer without Torch, CUDA, or downloads."""
+    """Train and save the local n-gram scorer without Torch, CUDA, or downloads."""
     dataset_file = Path(dataset_path)
     dataset = _read_dataset(dataset_file)
     documents = collect_dataset_texts(dataset)
     documents.extend(_read_generated_corpus(Path(corpus_path)))
     for activity in ACTIVITIES:
         for mood in MOODS:
+            sample_values = {
+                "title": "a sample local activity",
+                "artist": "a sample artist",
+                "app": "the foreground app",
+                "ram_gb": "8.0",
+                "unread_count": 8,
+            }
             documents.extend(
                 compose_candidates(
                     activity,
-                    {
-                        "title": "a sample local activity",
-                        "artist": "a sample artist",
-                        "app": "the foreground app",
-                        "ram_gb": "8.0",
-                        "unread_count": 8,
-                    },
+                    {**sample_values, "entity_available": False},
                     mood,
                 )
             )
     output = Path(model_path)
-    write_ngram_model(documents, output)
+    model = write_ngram_model(documents, output)
+    model["intent_model"] = train_intent_model()
+    temporary_path = output.with_suffix(output.suffix + ".tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8", newline="\n") as destination:
+            json.dump(model, destination, ensure_ascii=False, separators=(",", ":"))
+        temporary_path.replace(output)
+    except OSError:
+        temporary_path.unlink(missing_ok=True)
+        raise
     print(
-        f"Trained trigram scorer from {len(documents):,} local dialogue samples; "
+        f"Trained interpolated n-gram scorer from {len(documents):,} local dialogue samples; "
         f"saved {output}"
     )
     return output

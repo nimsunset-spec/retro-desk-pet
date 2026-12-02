@@ -20,6 +20,8 @@ from typing import Any, Callable, Iterable
 
 import psutil
 
+from core.fullscreen import get_monitor_bounds, is_fullscreen_window
+
 LOGGER = logging.getLogger(__name__)
 
 try:
@@ -341,7 +343,7 @@ class SystemMonitor:
         "browsing": (
             "chrome", "chromium", "edge", "msedge", "firefox", "brave",
             "opera", "vivaldi", "zen browser", "helium", "arc", "tor browser",
-            "waterfox", "floorp",
+            "waterfox", "floorp", "thorium",
         ),
     }
     _BROWSER_KEYWORDS = _ACTIVITY_KEYWORDS["browsing"]
@@ -369,6 +371,7 @@ class SystemMonitor:
         "tor browser",
         "waterfox",
         "floorp",
+        "thorium",
     }
     _FLIPKART_SEO_PREFIX = "online shopping site for mobiles"
     _BROWSER_EXECUTABLES = {
@@ -387,6 +390,7 @@ class SystemMonitor:
         "tor browser.exe",
         "waterfox.exe",
         "floorp.exe",
+        "thorium.exe",
     }
     _GAME_EXECUTABLES = {
         "minecraft.exe": "Minecraft",
@@ -415,6 +419,52 @@ class SystemMonitor:
         "genshinimpact.exe": "Genshin Impact",
         "starrail.exe": "Honkai: Star Rail",
     }
+    _BROWSER_DISPLAY_NAMES = {
+        "chrome": "Chrome",
+        "google chrome": "Chrome",
+        "chromium": "Chromium",
+        "msedge": "Microsoft Edge",
+        "edge": "Microsoft Edge",
+        "firefox": "Firefox",
+        "mozilla firefox": "Firefox",
+        "microsoft edge": "Microsoft Edge",
+        "brave": "Brave",
+        "zen": "Zen Browser",
+        "zen browser": "Zen Browser",
+        "helium": "Helium",
+        "opera": "Opera",
+        "vivaldi": "Vivaldi",
+        "arc": "Arc",
+        "tor": "Tor Browser",
+        "tor browser": "Tor Browser",
+        "waterfox": "Waterfox",
+        "floorp": "Floorp",
+        "thorium": "Thorium",
+    }
+    _CUSTOM_SITE_CATEGORIES: dict[str, str] = {}
+    _CUSTOM_SITE_CATEGORY_VALUES = frozenset(
+        {
+            "coding",
+            "terminal",
+            "github_work",
+            "ai_chat",
+            "youtube_video",
+            "youtube_music",
+            "streaming_media",
+            "messaging_call",
+            "shopping",
+            "system_tools",
+            "file_explorer",
+            "music",
+            "pinterest",
+            "social_media",
+            "study_work",
+            "creative_work",
+            "web_search",
+            "browsing",
+            "idle_browsing",
+        }
+    )
 
     def __init__(
         self,
@@ -455,6 +505,86 @@ class SystemMonitor:
             "source": "",
         }
         self._media_tracker: WindowsMediaTracker | None = None
+
+    @classmethod
+    def set_site_categories(cls, categories: dict[str, str]) -> None:
+        """Replace validated user-defined site keyword classifications."""
+        normalized: dict[str, str] = {}
+        for keyword, category in categories.items():
+            site = " ".join(str(keyword).casefold().split())
+            category_key = str(category).casefold().strip()
+            if (
+                re.fullmatch(r"[a-z0-9][a-z0-9 ._-]{0,78}", site)
+                and category_key in cls._CUSTOM_SITE_CATEGORY_VALUES
+            ):
+                normalized[site] = category_key
+        cls._CUSTOM_SITE_CATEGORIES = normalized
+
+    @classmethod
+    def _browser_display_name(cls, process_name: str, title: str = "") -> str:
+        basename = process_name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+        executable = basename.removesuffix(".exe")
+        known = cls._BROWSER_DISPLAY_NAMES.get(executable)
+        if known:
+            return known
+        if basename in cls._BROWSER_EXECUTABLES or "browser" in executable:
+            return " ".join(
+                word.capitalize() for word in re.split(r"[_\s-]+", executable) if word
+            )
+        suffix = re.search(r"\s+(?:-|—)\s+([^|—-]+)$", title.strip())
+        if suffix is not None:
+            candidate = suffix.group(1).strip()
+            lowered = candidate.casefold()
+            if (
+                lowered in cls._BROWSER_TITLE_SUFFIXES
+                or "browser" in lowered
+            ):
+                return cls._BROWSER_DISPLAY_NAMES.get(
+                    lowered,
+                    " ".join(
+                        word.capitalize()
+                        for word in re.split(r"[_\s-]+", candidate)
+                        if word
+                    ),
+                )
+        return ""
+
+    @staticmethod
+    def _is_ignored_os_window(title: str, process_name: str = "") -> bool:
+        normalized_title = " ".join(title.casefold().split())
+        normalized_process = process_name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+        ignored_titles = (
+            "system tray overflow window",
+            "notification center",
+            "task switching",
+            "jump list",
+            "popuphost",
+        )
+        return normalized_process == "popuphost.exe" or any(
+            marker in normalized_title for marker in ignored_titles
+        )
+
+    @staticmethod
+    def _state_from_snapshot(snapshot: ActivitySnapshot) -> ActiveWindowState:
+        return ActiveWindowState(
+            window_handle=snapshot.window_handle,
+            process_id=snapshot.process_id,
+            process_name=snapshot.process_name,
+            title=snapshot.active_window_title,
+            activity=snapshot.activity,
+            app_source=snapshot.app_source,
+            fullscreen=snapshot.fullscreen,
+            detail=snapshot.detail,
+            extra=snapshot.extra,
+            browser_tabs=snapshot.tab_names,
+            active_filename=snapshot.active_filename,
+            project_name=snapshot.project_name,
+            media_title=snapshot.media_title,
+            media_artist=snapshot.media_artist,
+            media_state=snapshot.media_state,
+            frame_bounds=snapshot.foreground_bounds,
+            taskbar_bounds=snapshot.taskbar_bounds,
+        )
 
     def sample(self) -> Telemetry:
         """Return the latest cached sample without making sensor calls."""
@@ -799,6 +929,7 @@ class SystemMonitor:
         window_handle = user32.GetForegroundWindow()
         if not window_handle:
             return self._make_window_state("", None, None, "", False)
+        monitor_rects = get_monitor_bounds()
 
         def window_info(handle: int) -> tuple[str, str, int | None, str]:
             class_buffer = ctypes.create_unicode_buffer(256)
@@ -860,6 +991,22 @@ class SystemMonitor:
             taskbar = user32.FindWindowW("Shell_TrayWnd", None)
             return window_bounds(taskbar) if taskbar else None
 
+        def fullscreen_for(
+            handle: int,
+            class_name: str,
+            title: str,
+            name: str,
+            process_id: int | None,
+        ) -> bool:
+            return is_fullscreen_window(
+                window_bounds(handle),
+                monitor_rects,
+                title=title,
+                window_class=class_name,
+                process_name=name,
+                is_pet=process_id == os.getpid(),
+            )
+
         def is_cloaked(handle: int) -> bool:
             try:
                 dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
@@ -883,6 +1030,7 @@ class SystemMonitor:
 
         class_name, title, process_id_value, process_name = window_info(window_handle)
         taskbar_rect = taskbar_bounds()
+        foreground_is_ignored = self._is_ignored_os_window(title, process_name)
         if self._is_desktop_window_class(class_name):
             return self._make_window_state(
                 title,
@@ -895,7 +1043,7 @@ class SystemMonitor:
                 taskbar_bounds=taskbar_rect,
             )
 
-        if process_id_value == os.getpid():
+        if process_id_value == os.getpid() or foreground_is_ignored:
             candidate = user32.GetWindow(window_handle, 2)
             for _ in range(64):
                 if not candidate:
@@ -914,28 +1062,42 @@ class SystemMonitor:
                         candidate_process_id,
                         candidate_process_name,
                     ) = window_info(candidate)
-                    if self._is_desktop_window_class(candidate_class):
-                        return self._make_window_state(
+                    if self._is_desktop_window_class(candidate_class) or (
+                        self._is_ignored_os_window(
                             candidate_title,
-                            int(candidate),
-                            candidate_process_id,
                             candidate_process_name,
-                            False,
-                            window_class=candidate_class,
-                            frame_bounds=window_bounds(candidate),
-                            taskbar_bounds=taskbar_rect,
                         )
+                    ):
+                        candidate = user32.GetWindow(candidate, 2)
+                        continue
                     return self._make_window_state(
                         candidate_title,
                         int(candidate),
                         candidate_process_id,
                         candidate_process_name,
-                        False,
+                        fullscreen_for(
+                            candidate,
+                            candidate_class,
+                            candidate_title,
+                            candidate_process_name,
+                            candidate_process_id,
+                        ),
                         window_class=candidate_class,
                         frame_bounds=window_bounds(candidate),
                         taskbar_bounds=taskbar_rect,
                     )
                 candidate = user32.GetWindow(candidate, 2)
+            if foreground_is_ignored:
+                return self._make_window_state(
+                    title,
+                    int(window_handle),
+                    process_id_value,
+                    process_name,
+                    False,
+                    window_class=class_name,
+                    frame_bounds=window_bounds(window_handle),
+                    taskbar_bounds=taskbar_rect,
+                )
             return self._make_window_state(
                 "",
                 int(window_handle),
@@ -946,20 +1108,13 @@ class SystemMonitor:
                 taskbar_bounds=taskbar_rect,
             )
 
-        rectangle = wintypes.RECT()
-        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        user32.GetWindowRect.restype = wintypes.BOOL
-        fullscreen = False
-        if user32.GetWindowRect(window_handle, ctypes.byref(rectangle)):
-            screen_width = int(user32.GetSystemMetrics(0))
-            screen_height = int(user32.GetSystemMetrics(1))
-            fullscreen = (
-                rectangle.left <= 2
-                and rectangle.top <= 2
-                and rectangle.right - rectangle.left >= screen_width - 2
-                and rectangle.bottom - rectangle.top >= screen_height - 2
-            )
-        combined_title = f"{process_name} {title}".lower()
+        fullscreen = fullscreen_for(
+            window_handle,
+            class_name,
+            title,
+            process_name,
+            process_id_value,
+        )
         browser_tabs: tuple[str, ...] = ()
         return self._make_window_state(
             title=title,
@@ -1029,12 +1184,24 @@ class SystemMonitor:
     ) -> ActiveWindowState:
         normalized = " ".join(title.split())
         site_title = cls._strip_title_suffixes(
-            re.sub(r"^\(\d+\)\s*", "", normalized),
+            re.sub(r"^(?:[•●]\s*|\(\d+\)\s*)+", "", normalized),
             cls._BROWSER_TITLE_SUFFIXES,
         )
         process_basename = process_name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+        browser_display_name = cls._browser_display_name(process_name, normalized)
+        custom_site_categories = cls._CUSTOM_SITE_CATEGORIES
+        if browser_display_name:
+            site_title = cls._strip_title_suffixes(
+                site_title,
+                {
+                    browser_display_name.casefold(),
+                    process_basename.removesuffix(".exe").replace("_", " "),
+                },
+            )
+        is_browser_process = bool(browser_display_name)
         cleaned_title = cls._clean_window_title(normalized)
         combined_title = f"{process_name} {normalized}".strip()
+        custom_site_keyword = ""
         spotify_title = ""
         spotify_artist = ""
         spotify_state = "unknown"
@@ -1108,7 +1275,8 @@ class SystemMonitor:
         }:
             activity = "system_tools"
             cleaned_title = cls._clean_window_title(normalized) or process_name
-        elif process_basename in cls._BROWSER_EXECUTABLES:
+        elif is_browser_process:
+            cleaned_title = cls._clean_window_title(site_title)
             lowered_title = site_title.casefold()
             search_query = cls._strip_title_suffixes(
                 site_title,
@@ -1128,10 +1296,24 @@ class SystemMonitor:
                 cleaned_title = ""
             elif any(
                 cls._matches_keyword(lowered_title, marker)
+                for marker in custom_site_categories
+            ):
+                custom_site = next(
+                    marker
+                    for marker in custom_site_categories
+                    if cls._matches_keyword(lowered_title, marker)
+                )
+                custom_site_keyword = custom_site
+                activity = custom_site_categories[custom_site]
+                cleaned_title = cls._clean_window_title(
+                    cls._strip_title_suffixes(site_title, {custom_site})
+                )
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
                 for marker in cls._ACTIVITY_KEYWORDS["ai_chat"]
             ):
                 activity = "ai_chat"
-                cleaned_title = cls._clean_window_title(normalized)
+                cleaned_title = cls._clean_window_title(site_title)
             elif "youtube" in lowered_title:
                 youtube_title = re.sub(
                     r"\s+(?:-|—|\|)\s+youtube\s*$",
@@ -1166,7 +1348,7 @@ class SystemMonitor:
                 for marker in cls._ACTIVITY_KEYWORDS["streaming_media"]
             ):
                 activity = "streaming_media"
-                cleaned_title = cls._clean_window_title(normalized) or site_title
+                cleaned_title = cls._clean_window_title(site_title) or site_title
             elif (
                 cls._FLIPKART_SEO_PREFIX in lowered_title
                 or any(
@@ -1181,14 +1363,14 @@ class SystemMonitor:
                 for marker in cls._ACTIVITY_KEYWORDS["messaging_call"]
             ):
                 activity = "messaging_call"
-                cleaned_title = cls._clean_window_title(normalized)
+                cleaned_title = cls._clean_window_title(site_title)
             elif any(
                 cls._matches_keyword(lowered_title, marker)
                 for marker in cls._ACTIVITY_KEYWORDS["github_work"]
             ):
                 activity = "github_work"
                 cleaned_title = cls._strip_service_prefix(
-                    cls._clean_window_title(normalized),
+                    cls._clean_window_title(site_title),
                     ("GitHub", "GitLab", "GitKraken", "SourceTree"),
                 )
             elif any(
@@ -1197,7 +1379,7 @@ class SystemMonitor:
             ):
                 activity = "study_work"
                 cleaned_title = cls._strip_service_prefix(
-                    cls._clean_window_title(normalized),
+                    cls._clean_window_title(site_title),
                     (
                         "Google Docs",
                         "Microsoft Word",
@@ -1225,7 +1407,7 @@ class SystemMonitor:
             ):
                 activity = "creative_work"
                 cleaned_title = cls._strip_service_prefix(
-                    cls._clean_window_title(normalized),
+                    cls._clean_window_title(site_title),
                     (
                         "Figma",
                         "Canva",
@@ -1330,6 +1512,22 @@ class SystemMonitor:
             f"{process_name} {normalized}".lower(),
             activity,
         )
+        if custom_site_keyword:
+            app_source = re.sub(
+                r"[^a-z0-9]+",
+                "_",
+                custom_site_keyword.casefold(),
+            ).strip("_")
+        elif browser_display_name and activity in {
+            "browsing",
+            "web_search",
+            "idle_browsing",
+        }:
+            app_source = re.sub(
+                r"[^a-z0-9]+",
+                "_",
+                browser_display_name.casefold(),
+            ).strip("_")
         if (
             activity == "shopping"
             and cls._FLIPKART_SEO_PREFIX in site_title.casefold()
@@ -1466,8 +1664,15 @@ class SystemMonitor:
             "windows explorer",
             "recycle bin",
         } | SystemMonitor._BROWSER_TITLE_SUFFIXES
-        cleaned = re.sub(r"^\(\d+\)\s*", "", title.strip())
+        cleaned = re.sub(r"^(?:[•●]\s*|\(\d+\)\s*)+", "", title.strip())
         cleaned = SystemMonitor._strip_title_suffixes(cleaned, suffixes).strip(" -|—")
+        if re.fullmatch(
+            r"(?:chatgpt|gemini|claude)\s*[:—-]\s*"
+            r"(?:chat|ask anything|new chat|ai chat)\b.*",
+            cleaned,
+            flags=re.IGNORECASE,
+        ):
+            return ""
         if cleaned.casefold() in {"discord", "gemini", "chatgpt", "claude"}:
             return ""
         return cleaned
@@ -1834,6 +2039,11 @@ class SystemMonitor:
                 now = time.monotonic()
                 if now >= next_window_sample:
                     state = self._read_active_window()
+                    if self._is_ignored_os_window(state.title, state.process_name):
+                        with self._lock:
+                            previous_state = self._active_window_state
+                            previous_snapshot = self._snapshot or self._empty_snapshot()
+                        state = previous_state or self._state_from_snapshot(previous_snapshot)
                     if state.error:
                         with self._lock:
                             previous = self._active_window_state

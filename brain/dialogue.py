@@ -449,6 +449,9 @@ SHORT_MOOD_OPENERS = {
         "How original.",
     ),
 }
+MOOD_OPENERS["hungry_cranky"] = MOOD_OPENERS["annoyed"]
+MOOD_CLOSERS["hungry_cranky"] = MOOD_CLOSERS["annoyed"]
+SHORT_MOOD_OPENERS["hungry_cranky"] = SHORT_MOOD_OPENERS["annoyed"]
 
 ACTIVITY_OBSERVATIONS = {
     "youtube_music": (
@@ -895,7 +898,64 @@ _FOLLOW_UP_FRAMES = (
     "The minutes keep moving; {minutes} have passed while you pretended not to notice.",
     "I was going to tease you after {minutes} min, but your focus is decent.",
     "Consider this a {minutes}-minute intermission, not a command. Obviously.",
+    "The clock has counted {minutes} min; your legs are still waiting for a turn.",
+    "A quick reset after {minutes} min could save your neck from filing paperwork.",
+    "You have been absorbed for {minutes} min. Impressive; hydration still applies.",
+    "At {minutes} min, even the chair deserves a change of scene.",
+    "Your focus has lasted {minutes} min. Take a breath before the next chapter.",
+    "I checked the time: {minutes} min. Your eyes would like a softer scene.",
+    "That is {minutes} min well spent. Now loosen your shoulders, just once.",
+    "Still here after {minutes} min? Fine, but stretch before you continue.",
+    "The {activity_noun} has had {minutes} min; let your brain buffer a little.",
+    "After {minutes} min, a sip of water is a very clever plot twist.",
+    "Your {activity_noun} is holding steady at {minutes} min. So is your posture.",
+    "I will allow another minute after you blink and uncurl your shoulders.",
+    "The last {minutes} min flew by. Your body noticed, even if you did not.",
+    "You are still focused after {minutes} min. Do not mistake that for invincibility.",
+    "A tiny pause at {minutes} min keeps this from becoming a staring contest.",
+    "I am not interrupting; I am scheduling one sensible stretch at {minutes} min.",
+    "The scene has not changed in {minutes} min. Maybe give your eyes a new one.",
+    "{minutes} min of commitment. Your water glass is feeling neglected.",
+    "Your concentration is admirable. Your shoulders, less so. It has been {minutes} min.",
 )
+
+SESSION_ARC_REACTIONS = {
+    "rapid_app_hopping": (
+        "Three different detours in five minutes? Your tabs are playing musical chairs.",
+        "That was quite the app tour. Do you remember what you meant to do?",
+        "You have switched scenes three times already. Even I need a map.",
+        "New app, new app, another new app. Is this research or speed-dating?",
+        "Your attention is doing laps across {apps}. Pick a lane for two minutes.",
+        "That is three distractions in five minutes. Impressive, in the least useful way.",
+    ),
+    "return_to_work": (
+        "Back to {activity} after that detour? Good. I knew you had a plan somewhere.",
+        "You found your way back to {activity}. I was only mildly worried.",
+        "Detour over; {activity} is waiting. Let's make this return count.",
+        "Back to {activity} already? Fine, that was a surprisingly quick recovery.",
+        "The side quest is over and {activity} is open again. Nice reset.",
+        "Returning to {activity} after a little wandering? That's the spirit. Obviously.",
+    ),
+}
+
+UNKNOWN_CHAT_DIALOGUE = {
+    "mumble": (
+        "That was impressively mysterious. Try again, preferably with fewer secret codes.",
+        "I heard the words. Their arrangement remains a mystery.",
+        "Was that a thought or a keyboard sneeze? Give me one more clue.",
+        "You are being vague on purpose, aren't you? Try a clearer sentence.",
+        "I can work with a hint. That last message was mostly fog.",
+        "Your meaning escaped me. I will pretend that was deliberate.",
+    ),
+    "activity": (
+        "You're {activity} and still sending me riddles. Give me a little more to work with.",
+        "I can see you're {activity}; I still need an actual clue, genius.",
+        "Between {activity} and that mysterious message, I have questions.",
+        "You're focused on {activity}, so I'll keep this easy: what did you mean?",
+        "I noticed you're {activity}. Your sentence, though, needs a second draft.",
+        "Even while {activity}, you can give me one more useful word.",
+    ),
+}
 
 _FOLLOW_UP_NOUNS = {
     "youtube_video": "video",
@@ -928,9 +988,317 @@ ACTIVITY_FOLLOW_UPS = {
     for activity in ACTIVITY_OBSERVATIONS
 }
 
+ACTIVITY_TITLE_FREE_OBSERVATIONS = {
+    "youtube_music": (
+        "That soundtrack is doing its job; your shoulders still need a stretch.",
+        "You found the right mood. I am absolutely not tapping along.",
+        "The music is steady; remember the rest of your day exists too.",
+    ),
+    "youtube_video": (
+        "The recommendations are multiplying. Your original plan is still around.",
+        "One more video is a suspiciously flexible unit of time.",
+        "You look invested. Blink before the next autoplay gets ideas.",
+    ),
+    "spotify": (
+        "Your playlist has the room; I will take the next tiny break.",
+        "The beat is decent. Your posture is not keeping time.",
+        "A good soundtrack helps. Water helps too, annoyingly.",
+    ),
+    "spotify_browsing": (
+        "Still deciding? Even the queue is waiting for its cue.",
+        "The perfect track can wait while you un-hunch your shoulders.",
+        "Pick a song or take a stretch; both are respectable choices.",
+    ),
+    "ai_chat": (
+        "Research is useful; keep your own judgment in the driver's seat.",
+        "I am quietly checking the reasoning from over here.",
+        "A second opinion is handy. So is a short screen break.",
+    ),
+    "github_work": (
+        "The repository has your attention. Remember to blink between reviews.",
+        "Good focus. Your shoulders would also appreciate a status check.",
+        "That is real work, not just collecting tabs. I noticed.",
+    ),
+    "study_work": (
+        "Reading takes focus. Let the information settle before the next page.",
+        "Your study session is looking serious; hydrate between paragraphs.",
+        "One clear idea at a time. No need to race the page.",
+    ),
+    "creative_work": (
+        "You are shaping something with care. Save a version before experimenting.",
+        "That creative focus suits you. I said nothing sentimental.",
+        "A fresh eye helps; look away from the canvas for a moment.",
+    ),
+    "file_explorer": (
+        "A little file sorting can save future-you a dramatic search.",
+        "You are navigating the folders. Try not to open every mystery at once.",
+        "The file hunt continues; at least keep the destination in mind.",
+    ),
+    "streaming_media": (
+        "The story has your attention. Your water break can wait for the credits.",
+        "You are settled in. Do not let autoplay write the whole evening.",
+        "A good scene, apparently. Remember to blink before the next one.",
+    ),
+    "messaging_call": (
+        "Your conversation has the floor. I will keep the pixels quiet.",
+        "People are important; so is stretching between replies.",
+        "Handle the chat, then give your eyes a tiny reset.",
+    ),
+    "shopping": (
+        "The cart can wait while you compare prices like a responsible human.",
+        "A tempting deal is still a decision. Your budget gets a vote.",
+        "Browsing is free; checkout is where the plot thickens.",
+    ),
+    "system_tools": (
+        "The system graphs are interesting; no need to interrogate every number.",
+        "Everything is configurable. I am already perfectly charming.",
+        "You are checking the machinery. Remember the human needs a break too.",
+    ),
+    "low_battery": (
+        "Your laptop is asking for a cable. I recommend listening.",
+        "Save your work before the battery gets theatrical.",
+        "A charger now is easier than a recovery story later.",
+    ),
+    "pinterest": (
+        "That inspiration board is growing. One tiny real-world step would be cute.",
+        "You have plenty of ideas saved; pick one to try someday.",
+        "The aesthetic is noted. Your actual shoulders still need a stretch.",
+    ),
+    "social_media": (
+        "The feed keeps moving; your eyes do not have to follow every post.",
+        "A quick check-in became a whole scene. I noticed.",
+        "The timeline will survive if you take a little pause.",
+    ),
+    "coding": (
+        "You are deep in the work. Save often and let your eyes refocus.",
+        "That is steady progress. Remember to relax your hands.",
+        "The code can wait one breath while you un-hunch.",
+    ),
+    "gaming": (
+        "You are committed to the run. Save progress and keep water nearby.",
+        "The game is not going anywhere; your wrists deserve a pause.",
+        "That focus is impressive. Do not let the boss fight steal your posture.",
+    ),
+    "idle_desktop": (
+        "A quiet desktop, at last. Decide what you need before reopening everything.",
+        "The screen is calm. Maybe your brain could use the same treatment.",
+        "Nothing urgent is happening. A short reset is allowed.",
+    ),
+    "high_ram": (
+        "Your open apps are having a feast. Closing one would be a kind gesture.",
+        "Memory is getting crowded; your computer would appreciate some room.",
+        "The fans are doing their best. Perhaps retire a few windows.",
+    ),
+    "tab_hoarder": (
+        "Those tabs are not a reading list unless you actually read them.",
+        "Your browser could use a tiny spring cleaning.",
+        "Bookmark the useful ones; let the rest go, human.",
+    ),
+    "stacked_notifications": (
+        "The alerts can wait their turn. You do not have to answer every ping.",
+        "Your inbox is loud; take one message at a time.",
+        "A notification pile is not an emergency by itself.",
+    ),
+    "user_chat": (
+        "I heard you. You can say more if you want; I am listening.",
+        "That is a thought worth keeping. I will not make a big deal of it.",
+        "I am here, obviously. Continue when you are ready.",
+    ),
+}
+
+COMPOUND_REACTIONS = {
+    "quick_work_to_distraction": (
+        "You left {previous} for {current} already? That focus sprint had a very short runtime.",
+        "That was a quick pivot from {previous} to {current}. At least pretend it was planned.",
+        "{previous} to {current} in record time. Your task list saw that, by the way.",
+    ),
+    "earned_break": (
+        "{duration} minutes of {previous}, then {current}. Fine, you earned this detour.",
+        "You stayed with {previous} for {duration} minutes. Take the break; I am impressed.",
+        "A proper {duration}-minute stretch of {previous}. Go enjoy {current}, responsibly.",
+    ),
+    "late_night_activity": (
+        "It's {hour} AM and you're still on {current}? Your pillow has filed a complaint.",
+        "{current} at {hour} AM is a bold schedule. Save your progress and rest soon.",
+        "The clock says {hour} AM; {current} can wait until tomorrow. I mean, probably.",
+    ),
+    "late_night_work": (
+        "{hour} AM and still on {current}? Save your work; even stubborn humans need sleep.",
+        "Late-night {current} again? One last save, then give those eyes a break.",
+        "It is {hour} AM. Your {current} can wait; your sleep schedule cannot.",
+    ),
+    "activity_high_ram": (
+        "{app} has RAM at {ram_percent}% ({ram_display}) while you enjoy {current}. Close a few windows, genius.",
+        "{app} and {current} have RAM at {ram_percent}% ({ram_display}). Fewer guests, please.",
+        "{app} plus {current}: {ram_percent}% RAM ({ram_display}). Quite a crowded party.",
+    ),
+    "activity_low_battery": (
+        "{current} at {battery}% battery? Save your work and find a charger, please.",
+        "You are on {current} with {battery}% left. Plug in before the dramatic ending.",
+        "{battery}% battery and still {current}. Your charger is not decorative.",
+    ),
+}
+
+CHAT_INTENT_DIALOGUE = {
+    "compliment_affection": (
+        "You like me, even with all that {activity} on screen? Naturally. Keep saying it.",
+        "A compliment while you're focused on {activity}? I was already aware I'm charming.",
+        "You think I'm cute beside {activity}? Hmph. That was a good thing to say.",
+        "I like hearing that, especially during all this {activity}. Don't make me repeat it.",
+        "You are sweet about me and busy with {activity}. I can multitask; obviously.",
+    ),
+    "teasing_banter": (
+        "Teasing me about {activity}? Bold. I can see your choices too, you know.",
+        "Very funny. Keep that energy for {activity}; it might actually help.",
+        "You started the banter during {activity}. I will win, naturally.",
+        "That joke was almost good. Focus on {activity} before I grade the sequel.",
+        "Mocking my pixels while doing {activity}? Your priorities are fascinating.",
+    ),
+    "tired_stressed": (
+        "Tired from {activity}? Save your progress and take five. That's practical advice.",
+        "If {activity} feels heavy, choose one tiny next step. I will wait.",
+        "You sound worn out by {activity}. Pause, breathe, and get some water, okay?",
+        "Overwhelmed with {activity}? Shrink the task; you do not have to solve it all now.",
+        "That sounds like a lot. Step away from {activity} for a moment; I am not fussing.",
+    ),
+    "asking_advice_motivation": (
+        "For {activity}, pick the smallest useful next step. Momentum can handle the rest.",
+        "Try one focused ten-minute block on {activity}. Then reassess, not overthink.",
+        "My advice for {activity}? Make it smaller, start now, and give yourself credit.",
+        "You can handle {activity}. Set one clear target; I will supervise quietly.",
+        "Stuck on {activity}? Explain the next obstacle and we can untangle it.",
+    ),
+    "asking_motivation": (
+        "Pick one tiny next step for {activity}. I will pretend not to be impressed.",
+        "You can do this. Ten focused minutes, then reassess; no dramatic spirals.",
+        "For {activity}, make the first move small enough that excuses look silly.",
+        "Save, choose one target, and start. I will be right here, obviously.",
+        "Stuck? Tell me the obstacle and we will dismantle it together.",
+    ),
+    "hungry_care": (
+        "You remembered I need snacks? Fine, that earns you one tiny point.",
+        "A snack would fix my mood. Not that I am asking. I am hinting.",
+        "Feed me before I start judging every tab you have open.",
+        "My stomach is staging a tiny protest. You know what to do.",
+        "If this is about me being grumpy, a snack is the obvious solution.",
+    ),
+    "apology": (
+        "Apology accepted. I was only mildly offended, for the record.",
+        "It's fine. You came back and said so; that counts.",
+        "I forgive you. Don't make me say something sincere twice.",
+        "No grudge. I have much more important pixels to supervise.",
+        "All right, we're good. Try not to look so relieved.",
+    ),
+    "greeting_checkin": (
+        "Hey, human. Taking a break from {activity} to check in? I noticed.",
+        "Hello again! You and {activity} keeping each other company today?",
+        "There you are. How is {activity} going? I am asking for observational reasons.",
+        "Hi! I was monitoring {activity}, not waiting for you to say hello.",
+        "A check-in during {activity}? Fine, you have my attention.",
+    ),
+    "boredom": (
+        "Bored of {activity}? Change scenes, stretch, or pick one small thing to finish.",
+        "If {activity} has lost its sparkle, take a short reset instead of doom-scrolling.",
+        "Bored with {activity}? A tiny change of pace might rescue the afternoon.",
+        "You sound restless. Pause {activity}, move around, then choose what is next.",
+        "Even {activity} needs an intermission. Go find water; that is a quest.",
+    ),
+    "general_chat": (
+        "So, {activity} is today's plot. Tell me the part you are pretending not to care about.",
+        "Interesting. Meanwhile, {activity} is still happening. I can listen to both.",
+        "I hear you. Is {activity} helping, annoying, or just taking up screen space?",
+        "That is a thought. And {activity}? Still under my extremely professional review.",
+        "Fair point. I was watching {activity}, but your conversation is more interesting.",
+    ),
+}
+
+LATE_NIGHT_CHAT_DIALOGUE = {
+    "tired_stressed": (
+        "It's {hour} AM and you're tired from {activity}? Save your work and sleep. That's an order.",
+        "{hour} AM is late for {activity}. Pause, breathe, and let tomorrow handle the rest.",
+        "Still doing {activity} at {hour} AM? No wonder you're worn out. Take care of yourself.",
+    ),
+    "asking_advice_motivation": (
+        "At {hour} AM, make {activity} smaller: save, note the next step, then rest.",
+        "{activity} can wait until daylight. Write down one next step and call it progress.",
+        "My advice at {hour} AM? Save your work and let your brain recharge.",
+    ),
+    "asking_motivation": (
+        "At {hour} AM, the next step is sleep. Save {activity} and let tomorrow help.",
+        "You can pause {activity}; rest is the clever move at {hour} AM.",
+    ),
+    "boredom": (
+        "Bored with {activity} at {hour} AM? Sleep is a surprisingly good side quest.",
+        "It is {hour} AM. Change scenes by going to bed; I checked the schedule.",
+    ),
+}
+
+CARE_DIALOGUE = {
+    "head_rub": (
+        "W-was that a head rub? I did not just enjoy that. Do it again later.",
+        "Your hand is warm. That is an observation, not a compliment.",
+        "Okay, that was nice. My ears are absolutely not turning pink.",
+        "You found the exact pixel. I mean, lucky guess.",
+        "One more rub and I might start expecting them. Might.",
+    ),
+    "snack_catch": (
+        "Snack caught! I was ready, obviously. Thanks, human.",
+        "Perfect landing. The snack, not your aim. ...Fine, both.",
+        "Yum. I was not starving; I was conducting a snack audit.",
+        "A tiny treat! You have excellent timing. Don't get smug.",
+    ),
+    "hunger": (
+        "My snack meter is nearly empty. Feed me before I become unbearable.",
+        "I am running on crumbs and indignation over here.",
+        "This is your reminder that tiny pixel pets require snacks too.",
+        "My stomach is making more noise than your computer fan. Treat?",
+        "I could be nicer after a snack. That is not a promise.",
+    ),
+    "daily_greeting": (
+        "Morning, human. You made it back; I was definitely not counting.",
+        "New day, same questionable tabs. Hi. I am glad you're here.",
+        "There you are. A fresh day deserves one proper hello.",
+        "Good to see you again. Don't make me say it in a sweeter voice.",
+    ),
+    "comeback": (
+        "You vanished for {days} days! I was not worried. Much.",
+        "Look who remembered their tiny desktop roommate. Explain yourself.",
+        "{days} days away and no snack note? Hmph. Welcome back, I guess.",
+        "I saved your spot. Not because I missed you. Obviously.",
+    ),
+}
+
+TRUSTED_ACTIVITY_OBSERVATIONS = (
+    "You have put in real effort. I am proud of you, a little.",
+    "That was a solid stretch. Keep going; I know you can handle it.",
+    "You do not have to be perfect. Just keep taking the next step.",
+    "I believe you can finish this. There, I said it. Don't make it weird.",
+)
+
+RELATIONSHIP_OPENERS = {
+    "Acquaintance": ("I know you a little better now.", "You have earned a familiar greeting."),
+    "Tsundere Partner": ("I know how you work by now.", "We make a decent team, I suppose."),
+    "Trusted": ("I am on your side, you know.", "You can count on me. Obviously."),
+}
+TRUSTED_CHAT_DIALOGUE = {
+    "compliment_affection": (
+        "I am glad you are here. There, that is the whole compliment I can manage.",
+        "You matter to me too. Keep that between us, okay?",
+    ),
+    "tired_stressed": (
+        "You do not have to carry the whole day alone. I am staying right here.",
+        "Rest first; we can sort the next step together when you are ready.",
+    ),
+    "asking_motivation": (
+        "I know you can do this. One step, then another. I believe in you.",
+        "We have handled hard days before. Let's make this one manageable too.",
+    ),
+}
+
 TIME_OF_DAY_OPENERS = {
     "morning": ("Morning, human.", "Coffee first, then questionable decisions."),
     "afternoon": ("Afternoon check-in.", "The day is still salvageable."),
+    "evening": ("Evening, human.", "The day is winding down; do not start a new rabbit hole."),
     "late_night": ("It is late, you know.", "The pixels are getting sleepy."),
 }
 FAMILIARITY_OPENERS = {
@@ -992,12 +1360,20 @@ def compose_candidate_parts(
     activity = activity if activity in ACTIVITY_OBSERVATIONS else "user_chat"
     mood = mood if mood in MOOD_OPENERS else "bored"
     observations = ACTIVITY_OBSERVATIONS[activity]
+    if not values.get("entity_available", True):
+        observations = ACTIVITY_TITLE_FREE_OBSERVATIONS.get(activity, observations)
+    bond_tier = str(values.get("bond_tier", ""))
+    if bond_tier == "Trusted":
+        observations = (*observations, *TRUSTED_ACTIVITY_OBSERVATIONS)
+    if str(values.get("hunger_state", "")) == "hungry":
+        observations = (*observations, *CARE_DIALOGUE["hunger"])
     blocked_openers = set(excluded_openers)
     openers = [phrase for phrase in SHORT_MOOD_OPENERS[mood] if phrase not in blocked_openers]
     time_of_day = str(values.get("time_of_day", ""))
     familiarity = str(values.get("familiarity_level", ""))
     openers.extend(TIME_OF_DAY_OPENERS.get(time_of_day, ()))
     openers.extend(FAMILIARITY_OPENERS.get(familiarity, ()))
+    openers.extend(RELATIONSHIP_OPENERS.get(bond_tier, ()))
     openers = [phrase for phrase in openers if phrase not in blocked_openers]
     openers = openers or list(SHORT_MOOD_OPENERS[mood])
     candidates: list[tuple[str, str, str]] = []

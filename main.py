@@ -317,6 +317,15 @@ class ReactionWorker:
         if kind == "alerts":
             telemetry = payload
             stats = self._memory.get_stats()
+            if (
+                float(stats.get("hunger", 100.0)) < 15.0
+                and time.time() - self._last_alert_at.get("pet_hungry", 0.0) >= 30 * 60
+            ):
+                self._last_alert_at["pet_hungry"] = time.time()
+                reaction = self._brain.hunger_complaint_reaction()
+                self._memory.add_chat_log("system", reaction["message"])
+                self._memory.record_notification("pet_hungry", "care")
+                return reaction["message"]
             for alert in self._brain.proactive_alerts(telemetry, stats):
                 if time.time() - self._last_alert_at.get(alert, 0.0) < 15 * 60:
                     continue
@@ -339,7 +348,17 @@ class ReactionWorker:
                 telemetry.app_source or telemetry.process_name,
                 telemetry.sampled_at,
             )
-            return None
+            ritual = self._memory.record_launch_ritual(telemetry.sampled_at)
+            if not ritual["kind"]:
+                return None
+            familiarity = self._memory.familiarity_summary()
+            reaction = self._brain.startup_ritual_reaction(
+                str(ritual["kind"]),
+                int(ritual["days_absent"]),
+                str(familiarity["bond_tier"]),
+            )
+            self._persist_pet_reaction(reaction)
+            return reaction
 
         if kind == "track_activity":
             telemetry = payload
@@ -395,6 +414,7 @@ class ReactionWorker:
 
         if kind == "daily_recap_stats":
             summary = self._memory.daily_activity_summary()
+            summary["bond_tier"] = self._memory.familiarity_summary()["bond_tier"]
             reaction = self._brain.daily_recap_reaction(summary)
             stats = self._memory.get_stats(persist_decay=False)
             reaction["message"] = (
@@ -504,8 +524,8 @@ class PetApp(QObject):
         self.monitor = SystemMonitor(interval_seconds=0.5, window_poll_interval_seconds=0.5)
         self.brain = BrainEngine()
         self.custom_lines = CustomLines(parent=self)
-        self.brain.set_custom_lines(self.custom_lines.lines)
-        self.custom_lines.data_changed.connect(self.brain.set_custom_lines)
+        self._apply_custom_lines(self.custom_lines.lines)
+        self.custom_lines.data_changed.connect(self._apply_custom_lines)
         self.custom_lines.error_occurred.connect(self._handle_custom_lines_error)
         self.sound_effects = SoundEffects()
         self.pet_window.set_sound_effects_enabled(self.sound_effects.enabled)
@@ -576,6 +596,7 @@ class PetApp(QObject):
         self.pet_window.sound_effects_requested.connect(
             self._set_sound_effects_enabled
         )
+        self.pet_window.ghost_mode_requested.connect(self._set_ghost_mode_enabled)
         self.pet_window.clicked.connect(self._handle_poke)
         self.pet_window.double_clicked.connect(self._toggle_chat)
         self.pet_window.position_changed.connect(self._reposition_bubble_if_visible)
@@ -603,6 +624,7 @@ class PetApp(QObject):
             window_callback=self.sensor_events.window_changed.emit,
         )
         initial_telemetry = self.monitor.get_snapshot()
+        self.pet_window.set_fullscreen_stealth(initial_telemetry.fullscreen)
         self._last_observed_activity = initial_telemetry.activity
         self._last_activity_signature = self._activity_signature(initial_telemetry)
         self._ambient_activity_signature = self._last_activity_signature
@@ -984,7 +1006,7 @@ class PetApp(QObject):
             state = self._temporary_sprite_state
         elif self._activity_sprite_state is not None:
             state = self._activity_sprite_state
-        elif stats["hunger"] >= 75:
+        elif stats["hunger"] < 15:
             state = "hungry"
         elif stats["energy"] <= 25:
             state = "sleepy"
@@ -1029,6 +1051,7 @@ class PetApp(QObject):
 
     @pyqtSlot(object)
     def _handle_telemetry_update(self, telemetry: ActivitySnapshot) -> None:
+        self.pet_window.set_fullscreen_stealth(telemetry.fullscreen)
         if self._activity_signature(telemetry) != self._last_activity_signature:
             self._check_activity(telemetry)
         self._check_reactive_alerts(telemetry)
@@ -1209,6 +1232,9 @@ class PetApp(QObject):
         if result is None:
             if kind in {"activity", "ambient", "poke"}:
                 print(f"[PET-DEBUG] Skipped {kind} reaction: generator returned no result.")
+            return
+        if kind == "initial_activity":
+            self._show_reaction(result, immediate=True)
             return
         if kind == "activity":
             if (
@@ -1453,6 +1479,8 @@ class PetApp(QObject):
         return False
 
     def _check_idle_daydream(self, telemetry: ActivitySnapshot) -> None:
+        if telemetry.fullscreen is True:
+            return
         now = time.monotonic()
         if telemetry.activity != "other":
             signature = self._activity_signature(telemetry)
@@ -1510,8 +1538,11 @@ class PetApp(QObject):
         sound_effect = {
             "feed": "feed",
             "pet": "pet",
+            "head_rub": "pet",
             "play": "pet",
         }.get(action, "bubble_pop")
+        if action == "feed":
+            self.pet_window.sprite.start_snack_animation()
         self._show_reaction(
             reaction,
             immediate=True,
@@ -1601,6 +1632,7 @@ class PetApp(QObject):
             music_playing,
             sleepy_idle,
             stress_warning,
+            self._mode == "chill",
         )
 
     def _update_perching(self, telemetry: ActivitySnapshot) -> None:
@@ -1707,6 +1739,13 @@ class PetApp(QObject):
     def _set_sound_effects_enabled(self, enabled: bool) -> None:
         self.sound_effects.set_enabled(enabled)
         self.pet_window.set_sound_effects_enabled(enabled)
+
+    def _set_ghost_mode_enabled(self, enabled: bool) -> None:
+        self.pet_window.set_ghost_mode_enabled(enabled)
+
+    def _apply_custom_lines(self, data: dict[str, Any]) -> None:
+        self.brain.set_custom_lines(data)
+        self.monitor.set_site_categories(data.get("site_categories", {}))
 
     def _edit_custom_lines(self) -> None:
         opened = QDesktopServices.openUrl(

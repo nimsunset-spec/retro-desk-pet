@@ -42,6 +42,7 @@ class PixelPanel(QWidget):
             "bored": "#fff6d8",
             "smug": "#e8e4ff",
             "sleepy": "#e1f2d8",
+            "hungry_cranky": "#ffe0d2",
         }
         painter.setBrush(QColor(panel_colors.get(self.mood, "#fff6d8")))
         if self.pointer_side == "top":
