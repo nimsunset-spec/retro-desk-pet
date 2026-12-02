@@ -10,4 +10,5 @@ data/*.db
 /brain/tsundere_corpus.jsonl
 build/
 dist/
+*.zip
 *.egg-info/
