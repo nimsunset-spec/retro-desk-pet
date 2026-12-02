@@ -7,12 +7,14 @@ import unittest
 from pathlib import Path
 
 from brain.dialogue import (
+    ACTIVITY_FOLLOW_UPS,
     ACTIVITY_OBSERVATIONS,
     ACTIVITIES,
     MOODS,
     MOOD_CLOSERS,
     MOOD_OPENERS,
     compose_candidates,
+    safe_format,
 )
 from brain.engine import BrainEngine
 from brain.generate_dataset import (
@@ -57,9 +59,50 @@ class TsundereEngineTests(unittest.TestCase):
                     self.assertNotIn("working on working on", response.lower())
                     self.assertNotIn("playing playing", response.lower())
 
+    def test_activity_pools_cover_initial_and_sustained_dialogue_safely(self) -> None:
+        for activity in ACTIVITIES:
+            with self.subTest(activity=activity):
+                self.assertGreaterEqual(len(ACTIVITY_OBSERVATIONS[activity]), 15)
+                self.assertGreaterEqual(len(ACTIVITY_FOLLOW_UPS[activity]), 25)
+                self.assertEqual(
+                    len(ACTIVITY_FOLLOW_UPS[activity]),
+                    len(set(ACTIVITY_FOLLOW_UPS[activity])),
+                )
+                initial = compose_candidates(
+                    activity,
+                    {
+                        "title": "a sample title",
+                        "artist": "a sample artist",
+                        "app": "the app",
+                        "ram_gb": "8.0",
+                        "unread_count": 8,
+                        "battery": 14,
+                        "tab_count": 24,
+                    },
+                    "annoyed",
+                )
+                follow_ups = [
+                    safe_format(
+                        template,
+                        {"minutes": 17, "activity_noun": "activity"},
+                    )
+                    for template in ACTIVITY_FOLLOW_UPS[activity]
+                ]
+                self.assertTrue(all(len(line) <= 130 for line in initial))
+                self.assertTrue(all(len(line) <= 130 for line in follow_ups))
+
+        self.assertNotIn(
+            "{",
+            safe_format(
+                "Title {title}; artist {artist}; battery {battery}%; "
+                "memory {ram_gb} GB; folder {folder}; goal {goal}.",
+                {},
+            ),
+        )
+
     def test_corpus_generator_covers_all_categories_and_moods(self) -> None:
         examples = list(iter_examples())
-        self.assertEqual(len(examples), 20_000)
+        self.assertEqual(len(examples), 35_000)
         self.assertEqual(set(SCENARIOS), set(ACTIVITIES))
         activities = {
             activity
@@ -211,7 +254,7 @@ class TsundereEngineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             output = root / "tsundere_corpus.jsonl"
-            write_dataset(output, example_count=100)
+            write_dataset(output, example_count=150)
             model_path = root / "ngram_model.json"
             result_path = train(
                 corpus_path=output,

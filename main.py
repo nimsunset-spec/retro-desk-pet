@@ -13,7 +13,8 @@ from datetime import date
 from typing import Any
 
 from PyQt6.QtCore import QObject, QPoint, QTimer, Qt, pyqtSignal, pyqtSlot
-from PyQt6.QtGui import QCursor
+from PyQt6.QtGui import QCursor, QDesktopServices
+from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import QApplication
 
 from brain.engine import BrainEngine
@@ -22,8 +23,11 @@ from core.autostart import (
     enable_autostart,
     sync_autostart_path,
 )
+from core.custom_lines import CustomLines
 from core.memory import PetMemory
+from core.reminders import ReminderScheduler, parse_reminder_request
 from core.resources import resource_path
+from core.sound import SoundEffects
 from core.sensors import (
     ActivitySnapshot,
     SystemMonitor,
@@ -35,6 +39,7 @@ from core.sensors import (
 from core.window_tracker import compute_perch_target
 from ui.chat_bubble import ChatBubble
 from ui.pet_window import PetWindow
+from ui.tray import TrayController
 
 
 class SensorEventBridge(QObject):
@@ -46,8 +51,21 @@ class SensorEventBridge(QObject):
     notification_summary = pyqtSignal(int, object)
 
 
+class ReminderEventBridge(QObject):
+    """Marshal timer expirations from the reminder thread to the UI thread."""
+
+    expired = pyqtSignal(str)
+
+
 class ReactionWorker:
     """Run dialogue generation and all conversation/history writes off the UI thread."""
+
+    @staticmethod
+    def _format_recap_stats(stats: dict[str, Any]) -> str:
+        hunger = round(float(stats["hunger"]))
+        energy = round(float(stats["energy"]))
+        joy = round(float(stats["happiness"]))
+        return f"Hunger {hunger}% • Energy {energy}% • Joy {joy}%"
 
     def __init__(
         self,
@@ -84,7 +102,10 @@ class ReactionWorker:
             "set_goal",
             "complete_goal",
             "finish_sprint",
+            "reminder_expired",
         } else 5 if kind == "activity" else 10
+        if kind == "chat":
+            priority = 1
         self._tasks.put((priority, next(self._task_sequence), (kind, token, payload)))
         if priority == 0:
             print(
@@ -175,18 +196,21 @@ class ReactionWorker:
             if not self._is_activity_current(token):
                 return None
             if payload.get("focus_distraction"):
-                return self._brain.focus_distraction_reaction(
+                reaction = self._brain.focus_distraction_reaction(
                     payload["telemetry"],
                     payload["goal"],
                     payload["remaining_seconds"],
                 )
+                reaction["_sound_effect"] = "timer_alert"
+                return reaction
             if payload.get("chill_mode"):
                 chill_reaction = self._brain.chill_activity_reaction(
-                    payload["telemetry"]
+                    payload["telemetry"],
+                    self._memory,
                 )
                 if chill_reaction is not None:
                     return chill_reaction
-            return self._brain.context_reaction(payload["telemetry"])
+            return self._brain.context_reaction(payload["telemetry"], self._memory)
 
         if kind == "notification":
             event: SystemNotification = payload
@@ -204,6 +228,8 @@ class ReactionWorker:
             event, telemetry = payload
             reaction = self._brain.hardware_reaction(event, telemetry)
             if reaction is not None:
+                if event == "low_battery":
+                    reaction["_sound_effect"] = "timer_alert"
                 self._memory.record_notification(event, "hardware")
                 self._persist_pet_reaction(reaction)
             return reaction
@@ -217,7 +243,7 @@ class ReactionWorker:
         if kind in {"ambient", "poke"}:
             telemetry = payload
             reaction = (
-                self._brain.ambient_reaction(telemetry)
+                self._brain.ambient_reaction(telemetry, self._memory)
                 if kind == "ambient"
                 else self._brain.poke_reaction(telemetry, self._memory)
             )
@@ -250,7 +276,16 @@ class ReactionWorker:
                 str(result.get("opener", "")),
                 str(result.get("closer", "")),
             )
+            self._persist_spoken_template(
+                str(result["response"]),
+                result,
+            )
             return result
+
+        if kind == "reminder_expired":
+            reaction = self._brain.reminder_reaction(str(payload))
+            self._persist_pet_reaction(reaction)
+            return reaction
 
         if kind == "action":
             action, reaction = payload
@@ -276,6 +311,7 @@ class ReactionWorker:
                 str(response.get("opener", "")),
                 str(response.get("closer", "")),
             )
+            self._persist_spoken_template(str(response["response"]), response)
             return None
 
         if kind == "alerts":
@@ -362,9 +398,7 @@ class ReactionWorker:
             reaction = self._brain.daily_recap_reaction(summary)
             stats = self._memory.get_stats(persist_decay=False)
             reaction["message"] = (
-                f'{reaction["message"]} | '
-                f'H{stats["hunger"]} E{stats["energy"]} '
-                f'J{stats["happiness"]}'
+                f'{reaction["message"]} | {self._format_recap_stats(stats)}'
             )
             self._persist_pet_reaction(reaction)
             return reaction
@@ -377,6 +411,24 @@ class ReactionWorker:
             reaction.get("opener", ""),
             reaction.get("closer", ""),
         )
+        self._persist_spoken_template(reaction["message"], reaction)
+
+    def _persist_spoken_template(
+        self,
+        message: str,
+        metadata: dict[str, Any],
+    ) -> None:
+        record_history = getattr(self._memory, "record_spoken_template", None)
+        if not callable(record_history):
+            return
+        template_id = str(metadata.get("_template_id") or "")
+        if not template_id:
+            template_id = BrainEngine._template_identifier("rendered", message)
+        opener_prefix = str(
+            metadata.get("_opener_prefix")
+            or BrainEngine._opening_prefix(message)
+        )
+        record_history(template_id, message, opener_prefix)
 
     def stop(self) -> None:
         self._tasks.put((100, next(self._task_sequence), None))
@@ -397,6 +449,7 @@ class PetApp(QObject):
     TAB_HOARDER_ALERT_COOLDOWN_SECONDS = 15 * 60
     TAB_HOARDER_TAB_THRESHOLD = 20
     TAB_HOARDER_BROWSER_MEMORY_MB = 2500.0
+    AMBIENT_COMMENTARY_DELAYS = (25.0, 45.0, 75.0)
     NOTIFICATION_SPEECH_GAP_SECONDS = 12.0
     NOTIFICATION_APP_COOLDOWN_SECONDS = 45.0
 
@@ -404,6 +457,10 @@ class PetApp(QObject):
         super().__init__()
         self.application = application
         self.pet_window = PetWindow("Pixel")
+        self.tray_controller = TrayController(
+            self.pet_window,
+            resource_path("assets", "sprites", "idle.png"),
+        )
         self.chat_bubble = ChatBubble(self.pet_window)
         self.pet_window.move(40, 100)
         self.pet_window.show()
@@ -446,6 +503,14 @@ class PetApp(QObject):
         self.pet_window.set_name(self._pet_stats["name"])
         self.monitor = SystemMonitor(interval_seconds=0.5, window_poll_interval_seconds=0.5)
         self.brain = BrainEngine()
+        self.custom_lines = CustomLines(parent=self)
+        self.brain.set_custom_lines(self.custom_lines.lines)
+        self.custom_lines.data_changed.connect(self.brain.set_custom_lines)
+        self.custom_lines.error_occurred.connect(self._handle_custom_lines_error)
+        self.sound_effects = SoundEffects()
+        self.pet_window.set_sound_effects_enabled(self.sound_effects.enabled)
+        self.reminder_events = ReminderEventBridge()
+        self.reminder_scheduler = ReminderScheduler(self.reminder_events.expired.emit)
         self.sensor_events = SensorEventBridge()
         self.notification_listener = WindowsNotificationListener(
             self.sensor_events.notification_received.emit,
@@ -492,6 +557,10 @@ class PetApp(QObject):
         )
         self.worker_result.connect(self._handle_worker_result, queued)
         self.worker_error.connect(self._handle_worker_error, queued)
+        self.reminder_events.expired.connect(
+            self._handle_reminder_expired,
+            queued,
+        )
         self.pet_window.action_requested.connect(self._perform_action)
         self.pet_window.autostart_requested.connect(
             self._handle_autostart_toggled
@@ -503,6 +572,10 @@ class PetApp(QObject):
         self.pet_window.dodge_requested.connect(self.pet_window.dodge_bounce)
         self.pet_window.recap_requested.connect(self._request_daily_recap)
         self.pet_window.reset_position_requested.connect(self._reset_pet_position)
+        self.pet_window.custom_lines_requested.connect(self._edit_custom_lines)
+        self.pet_window.sound_effects_requested.connect(
+            self._set_sound_effects_enabled
+        )
         self.pet_window.clicked.connect(self._handle_poke)
         self.pet_window.double_clicked.connect(self._toggle_chat)
         self.pet_window.position_changed.connect(self._reposition_bubble_if_visible)
@@ -532,6 +605,8 @@ class PetApp(QObject):
         initial_telemetry = self.monitor.get_snapshot()
         self._last_observed_activity = initial_telemetry.activity
         self._last_activity_signature = self._activity_signature(initial_telemetry)
+        self._ambient_activity_signature = self._last_activity_signature
+        self._ambient_commentary_count = 0
         self._last_perch_signature = self._activity_signature(initial_telemetry)
         self.reaction_worker.submit("initial_activity", 0, initial_telemetry)
         self._last_observed_late_night = initial_telemetry.late_night
@@ -560,7 +635,9 @@ class PetApp(QObject):
             )
             self._work_activity_since = now - min(elapsed_work, 24 * 60 * 60)
         self._next_idle_daydream_at = now + self._random.uniform(360.0, 480.0)
-        self._next_active_commentary_at = now + self._random.uniform(20.0, 30.0)
+        self._next_active_commentary_at = (
+            now + self.AMBIENT_COMMENTARY_DELAYS[0]
+        )
         self._position_bubble()
         self._sync_pet_state()
 
@@ -587,6 +664,9 @@ class PetApp(QObject):
 
     def _stop_sensors(self) -> None:
         try:
+            self.reminder_scheduler.stop()
+            self.custom_lines.close()
+            self.tray_controller.close()
             self.reaction_worker.stop()
             self.notification_listener.stop()
         finally:
@@ -659,7 +739,11 @@ class PetApp(QObject):
             self._break_reminded = False
         self._update_companion_status()
         reaction = reaction or self.brain.mode_reaction(mode, self._current_goal)
-        self._show_reaction(reaction, immediate=True)
+        self._show_reaction(
+            reaction,
+            immediate=True,
+            sound_effect="work_start" if mode == "work" else "bubble_pop",
+        )
         self.reaction_worker.submit(
             "set_mode",
             0,
@@ -689,6 +773,7 @@ class PetApp(QObject):
                 "message": f"Goal noted: “{cleaned_goal}.” I will not nag. Much.",
             }
             self.reaction_worker.submit("set_goal", 0, cleaned_goal)
+            sound_effect = "bubble_pop"
         elif self._current_goal and not self._goal_completed:
             self._goal_completed = True
             self._sprint_started_at = None
@@ -701,10 +786,15 @@ class PetApp(QObject):
                 completed_goal=True,
             )
             self.reaction_worker.submit("complete_goal", 0)
+            sound_effect = "goal_complete"
         else:
             return
         self._update_companion_status()
-        self._show_reaction(reaction, immediate=True)
+        self._show_reaction(
+            reaction,
+            immediate=True,
+            sound_effect=sound_effect,
+        )
         self.reaction_worker.submit("persist_reaction", 0, reaction)
 
     def _begin_goal_entry(self) -> None:
@@ -854,6 +944,8 @@ class PetApp(QObject):
         reaction: dict[str, str],
         transient: bool = False,
         immediate: bool = False,
+        sound_effect: str | None = "bubble_pop",
+        sound_mood: str | None = None,
     ) -> None:
         mood = reaction.get("mood", self._current_mood)
         if mood in self.pet_window.MOOD_STATES:
@@ -872,6 +964,8 @@ class PetApp(QObject):
         )
         self.chat_bubble.show_message(message, immediate=immediate)
         self._position_bubble()
+        if sound_effect is not None:
+            self.sound_effects.play(sound_effect, mood=sound_mood)
 
     def _set_temporary_sprite(self, state: str) -> None:
         self._temporary_sprite_state = state
@@ -1039,6 +1133,8 @@ class PetApp(QObject):
         )
         self._last_observed_activity = telemetry.activity
         self._last_activity_signature = activity_signature
+        self._ambient_activity_signature = activity_signature
+        self._ambient_commentary_count = 0
         self._last_observed_late_night = telemetry.late_night
         notifications: list[str] = []
         if entered_late_night_coding:
@@ -1050,9 +1146,8 @@ class PetApp(QObject):
 
         self._activity_sprite_state = None
         self._pending_activity_signature = activity_signature
-        self._next_active_commentary_at = time.monotonic() + self._random.uniform(
-            20.0,
-            30.0,
+        self._next_active_commentary_at = (
+            time.monotonic() + self.AMBIENT_COMMENTARY_DELAYS[0]
         )
         self._queue_activity_reaction(
             f"{self._activity_key(telemetry)}:{telemetry.detail[:48]}",
@@ -1129,13 +1224,14 @@ class PetApp(QObject):
                 return
             print("[PET-DEBUG] Activity reaction generated.", flush=True)
             self._activity_sprite_state = result["sprite"]
+            sound_effect = result.pop("_sound_effect", "bubble_pop")
             if (
                 self._mode == "work"
                 and self.monitor.latest_snapshot.activity
                 in {"youtube_video", "pinterest", "social_media", "gaming"}
             ):
                 self.pet_window.sprite.pop_alert()
-            self._show_reaction(result)
+            self._show_reaction(result, sound_effect=sound_effect)
             return
         if kind in {
             "notification",
@@ -1148,10 +1244,14 @@ class PetApp(QObject):
             "break_reminder",
             "late_night_care",
             "daily_recap_stats",
+            "reminder_expired",
         }:
             print(f"[PET-DEBUG] Generated background reaction: {kind}.", flush=True)
             if kind == "notification_count":
                 self.pet_window.sprite.pop_alert()
+            sound_effect = result.pop("_sound_effect", "bubble_pop")
+            if kind in {"finish_sprint", "reminder_expired"}:
+                sound_effect = "timer_alert"
             if kind == "finish_sprint":
                 self._familiarity.update(
                     {
@@ -1173,7 +1273,11 @@ class PetApp(QObject):
                             self.monitor.latest_snapshot,
                         )
                     return
-            self._show_reaction(result, transient=kind != "activity")
+            self._show_reaction(
+                result,
+                transient=kind != "activity",
+                sound_effect=sound_effect,
+            )
             return
         if kind == "chat":
             if token != self._chat_generation:
@@ -1350,16 +1454,27 @@ class PetApp(QObject):
 
     def _check_idle_daydream(self, telemetry: ActivitySnapshot) -> None:
         now = time.monotonic()
-        if telemetry.activity not in {"other", "idle_desktop"}:
+        if telemetry.activity != "other":
+            signature = self._activity_signature(telemetry)
+            if getattr(self, "_ambient_activity_signature", None) != signature:
+                self._ambient_activity_signature = signature
+                self._ambient_commentary_count = 0
+                self._next_active_commentary_at = (
+                    now + self.AMBIENT_COMMENTARY_DELAYS[0]
+                )
             if now < self._next_active_commentary_at:
                 return
-            self._next_active_commentary_at = now + self._random.uniform(
-                20.0,
-                30.0,
-            )
             if self.chat_bubble.isVisible() or self._pending_activity_reactions:
                 return
             self.reaction_worker.submit("ambient", 0, telemetry)
+            self._ambient_commentary_count += 1
+            delay_index = min(
+                self._ambient_commentary_count,
+                len(self.AMBIENT_COMMENTARY_DELAYS) - 1,
+            )
+            self._next_active_commentary_at = (
+                now + self.AMBIENT_COMMENTARY_DELAYS[delay_index]
+            )
             return
         if now < self._next_idle_daydream_at:
             return
@@ -1392,7 +1507,16 @@ class PetApp(QObject):
         if self._pet_stats["level"] > previous_level:
             reaction["message"] += f" Level up! I am now level {self._pet_stats['level']}."
         self._sync_pet_state()
-        self._show_reaction(reaction, immediate=True)
+        sound_effect = {
+            "feed": "feed",
+            "pet": "pet",
+            "play": "pet",
+        }.get(action, "bubble_pop")
+        self._show_reaction(
+            reaction,
+            immediate=True,
+            sound_effect=sound_effect,
+        )
         self.reaction_worker.submit(
             "action",
             0,
@@ -1413,7 +1537,13 @@ class PetApp(QObject):
             f"in {elapsed_ms:.2f}ms.",
             flush=True,
         )
-        self._show_reaction(reaction, transient=True, immediate=True)
+        self._show_reaction(
+            reaction,
+            transient=True,
+            immediate=True,
+            sound_effect="poke",
+            sound_mood=reaction.get("mood"),
+        )
         self.reaction_worker.submit("persist_reaction", 0, reaction)
 
     def _pause_auto_perching(self) -> None:
@@ -1554,26 +1684,44 @@ class PetApp(QObject):
         self._pending_activity_reactions.clear()
         self.activity_debounce_timer.stop()
         self._chat_generation += 1
-        telemetry = self.monitor.latest_snapshot
-        started = time.perf_counter()
-        response = self.brain.respond(
-            text,
-            telemetry=telemetry.as_dict(),
-            pet_stats=dict(self._pet_stats),
+        try:
+            reminder = parse_reminder_request(text)
+        except ValueError:
+            self._show_reaction(
+                {
+                    "message": "That timer is too long. Pick something within a week, human.",
+                    "mood": "annoyed",
+                    "sprite": "sassy",
+                },
+                immediate=True,
+            )
+            return
+        if reminder is not None:
+            self.reminder_scheduler.schedule(reminder)
+        telemetry = self.monitor.latest_snapshot.as_dict()
+        self.reaction_worker.submit("chat", self._chat_generation, (text, telemetry))
+
+    def _handle_reminder_expired(self, message: str) -> None:
+        self.reaction_worker.submit("reminder_expired", 0, message)
+
+    def _set_sound_effects_enabled(self, enabled: bool) -> None:
+        self.sound_effects.set_enabled(enabled)
+        self.pet_window.set_sound_effects_enabled(enabled)
+
+    def _edit_custom_lines(self) -> None:
+        opened = QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(self.custom_lines.path))
         )
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        reaction = {
-            "message": str(response["response"]),
-            "mood": str(response["mood"]),
-            "sprite": str(response["sprite"]),
-        }
-        print(
-            f"[PET-DEBUG] Triggered: chat; generated synchronously "
-            f"in {elapsed_ms:.2f}ms.",
-            flush=True,
-        )
-        self._show_reaction(reaction, immediate=True)
-        self.reaction_worker.submit("chat_persist", 0, (text, response))
+        if not opened:
+            print(
+                f"[PET-DEBUG] Could not open custom lines file: {self.custom_lines.path}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    @staticmethod
+    def _handle_custom_lines_error(message: str) -> None:
+        print(f"[PET-DEBUG] {message}", file=sys.stderr, flush=True)
 
     def _check_alerts(self) -> None:
         self.reaction_worker.submit("alerts", 0, self.monitor.get_snapshot().as_dict())

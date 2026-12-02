@@ -99,6 +99,8 @@ class ActivitySnapshot(Telemetry):
             "github_work",
             "study_work",
             "creative_work",
+            "file_explorer",
+            "system_tools",
         }:
             return "focus_work"
         if self.activity == "gaming":
@@ -108,6 +110,9 @@ class ActivitySnapshot(Telemetry):
             "youtube_video",
             "spotify",
             "spotify_browsing",
+            "streaming_media",
+            "shopping",
+            "messaging_call",
             "pinterest",
             "social_media",
             "browsing",
@@ -186,6 +191,17 @@ class SystemNotification:
 class SystemMonitor:
     """Sample foreground windows quickly and hardware telemetry less often."""
 
+    _GENERIC_MEDIA_TITLES = frozenset(
+        {
+            "spotify",
+            "spotify free",
+            "spotify premium",
+            "youtube",
+            "youtube music",
+            "vlc",
+            "media player",
+        }
+    )
     _ACTIVITY_KEYWORDS = {
         "gaming": (),
         "coding": (
@@ -223,7 +239,37 @@ class SystemMonitor:
             "groq",
             "perplexity",
         ),
-        "youtube_video": ("youtube", "netflix", "vlc", "prime video", "primevideo", "twitch"),
+        "youtube_video": ("youtube",),
+        "streaming_media": (
+            "netflix",
+            "crunchyroll",
+            "prime video",
+            "primevideo",
+            "disney+",
+            "disney plus",
+            "twitch",
+            "vlc",
+            "mpv",
+            "media player",
+        ),
+        "messaging_call": (
+            "whatsapp",
+            "telegram",
+            "discord",
+            "zoom",
+            "microsoft teams",
+            "teams",
+            "google meet",
+        ),
+        "shopping": ("amazon", "flipkart", "myntra", "ebay", "steam store"),
+        "system_tools": (
+            "task manager",
+            "windows settings",
+            "system settings",
+            "steam",
+            "epic games launcher",
+        ),
+        "file_explorer": ("file explorer", "windows explorer"),
         "music": ("spotify", "apple music", "soundcloud", "tidal", "deezer"),
         "pinterest": ("pinterest",),
         "social_media": (
@@ -294,11 +340,37 @@ class SystemMonitor:
         "text_editor": ("notepad", "notepad++", "gedit", "kate", "text editor", "mousepad"),
         "browsing": (
             "chrome", "chromium", "edge", "msedge", "firefox", "brave",
-            "opera", "vivaldi", "zen browser",
+            "opera", "vivaldi", "zen browser", "helium", "arc", "tor browser",
+            "waterfox", "floorp",
         ),
     }
     _BROWSER_KEYWORDS = _ACTIVITY_KEYWORDS["browsing"]
     _SEARCH_KEYWORDS = ("google search", "bing", "duckduckgo", "search results", "startpage")
+    _SEARCH_ENGINE_SUFFIXES = {
+        "google search",
+        "duckduckgo",
+        "bing",
+    }
+    _BROWSER_TITLE_SUFFIXES = {
+        "google chrome",
+        "chrome",
+        "microsoft edge",
+        "edge",
+        "mozilla firefox",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+        "chromium",
+        "zen browser",
+        "zen",
+        "helium",
+        "arc",
+        "tor browser",
+        "waterfox",
+        "floorp",
+    }
+    _FLIPKART_SEO_PREFIX = "online shopping site for mobiles"
     _BROWSER_EXECUTABLES = {
         "chrome.exe",
         "msedge.exe",
@@ -309,6 +381,12 @@ class SystemMonitor:
         "chromium.exe",
         "zen.exe",
         "zen browser.exe",
+        "helium.exe",
+        "arc.exe",
+        "tor.exe",
+        "tor browser.exe",
+        "waterfox.exe",
+        "floorp.exe",
     }
     _GAME_EXECUTABLES = {
         "minecraft.exe": "Minecraft",
@@ -468,6 +546,9 @@ class SystemMonitor:
             reported_media_artist = state.media_artist
             reported_media_state = state.media_state
             reported_media_source = "Spotify"
+        if self._is_generic_media_title(reported_media_title):
+            reported_media_title = ""
+            reported_media_artist = ""
         if reported_media_title and (foreground_is_media or foreground_is_youtube):
             activity = (
                 "youtube_music"
@@ -549,6 +630,12 @@ class SystemMonitor:
             browser_memory_mb=browser_memory_mb,
             background_processes=background_processes,
         )
+
+    @classmethod
+    def _is_generic_media_title(cls, title: str) -> bool:
+        normalized = " ".join(title.casefold().split())
+        normalized = re.sub(r"\.exe$", "", normalized)
+        return not normalized or normalized in cls._GENERIC_MEDIA_TITLES
 
     def _track_tabs(
         self,
@@ -943,20 +1030,7 @@ class SystemMonitor:
         normalized = " ".join(title.split())
         site_title = cls._strip_title_suffixes(
             re.sub(r"^\(\d+\)\s*", "", normalized),
-            {
-                "google chrome",
-                "chrome",
-                "microsoft edge",
-                "edge",
-                "mozilla firefox",
-                "firefox",
-                "brave",
-                "opera",
-                "vivaldi",
-                "chromium",
-                "zen browser",
-                "zen",
-            },
+            cls._BROWSER_TITLE_SUFFIXES,
         )
         process_basename = process_name.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
         cleaned_title = cls._clean_window_title(normalized)
@@ -995,17 +1069,69 @@ class SystemMonitor:
                 spotify_state = "playing"
             else:
                 spotify_title = cleaned_title
+        elif process_basename == "explorer.exe":
+            activity = "file_explorer"
+            cleaned_title = cls._clean_window_title(normalized)
+            cleaned_title = cls._strip_title_suffixes(
+                cleaned_title,
+                {"file explorer", "windows explorer", "explorer"},
+            )
+            if "\\" in cleaned_title or "/" in cleaned_title:
+                cleaned_title = cleaned_title.rstrip("\\/").replace("\\", "/").rsplit(
+                    "/",
+                    1,
+                )[-1]
+            cleaned_title = cleaned_title or "This PC"
+        elif process_basename in {
+            "vlc.exe",
+            "mpv.exe",
+            "wmplayer.exe",
+            "mediaplayer.exe",
+        }:
+            activity = "streaming_media"
+            cleaned_title = cls._clean_window_title(normalized) or process_name
+        elif process_basename in {
+            "discord.exe",
+            "whatsapp.exe",
+            "telegram.exe",
+            "zoom.exe",
+            "teams.exe",
+            "ms-teams.exe",
+        }:
+            activity = "messaging_call"
+            cleaned_title = cls._clean_window_title(normalized)
+        elif process_basename in {
+            "taskmgr.exe",
+            "systemsettings.exe",
+            "steam.exe",
+            "epicgameslauncher.exe",
+        }:
+            activity = "system_tools"
+            cleaned_title = cls._clean_window_title(normalized) or process_name
         elif process_basename in cls._BROWSER_EXECUTABLES:
             lowered_title = site_title.casefold()
-            if any(
+            search_query = cls._strip_title_suffixes(
+                site_title,
+                cls._SEARCH_ENGINE_SUFFIXES,
+            )
+            if search_query != site_title:
+                activity = "web_search"
+                cleaned_title = search_query.strip(" -|—")
+            elif lowered_title in {
+                "new tab",
+                "new tab page",
+                "about:blank",
+                "start page",
+                "blank page",
+            }:
+                activity = "idle_browsing"
+                cleaned_title = ""
+            elif any(
                 cls._matches_keyword(lowered_title, marker)
                 for marker in cls._ACTIVITY_KEYWORDS["ai_chat"]
             ):
                 activity = "ai_chat"
-                cleaned_title = cls._clean_window_title(normalized) or cls._word_boundary_limit(
-                    site_title,
-                    45,
-                )
+                cleaned_title = cls._clean_window_title(normalized)
             elif "youtube" in lowered_title:
                 youtube_title = re.sub(
                     r"\s+(?:-|—|\|)\s+youtube\s*$",
@@ -1034,7 +1160,28 @@ class SystemMonitor:
                     )
                     else "youtube_video"
                 )
-                cleaned_title = cls._clean_window_title(youtube_title) if youtube_title else "YouTube"
+                cleaned_title = cls._clean_window_title(youtube_title) or "YouTube"
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["streaming_media"]
+            ):
+                activity = "streaming_media"
+                cleaned_title = cls._clean_window_title(normalized) or site_title
+            elif (
+                cls._FLIPKART_SEO_PREFIX in lowered_title
+                or any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["shopping"]
+                )
+            ):
+                activity = "shopping"
+                cleaned_title = cls._clean_shopping_title(site_title)
+            elif any(
+                cls._matches_keyword(lowered_title, marker)
+                for marker in cls._ACTIVITY_KEYWORDS["messaging_call"]
+            ):
+                activity = "messaging_call"
+                cleaned_title = cls._clean_window_title(normalized)
             elif any(
                 cls._matches_keyword(lowered_title, marker)
                 for marker in cls._ACTIVITY_KEYWORDS["github_work"]
@@ -1100,7 +1247,9 @@ class SystemMonitor:
                     site_title,
                     flags=re.IGNORECASE,
                 ).strip(" -—|")
-                if pin_title.casefold() in {"", "home", "home feed", "pinterest"} or (
+                if site_title.casefold() == "pinterest":
+                    cleaned_title = "Pinterest"
+                elif pin_title.casefold() in {"", "home", "home feed", "pinterest"} or (
                     pin_title.casefold().startswith("pinterest - ")
                     and pin_title.rsplit(" - ", 1)[-1].casefold() in {"home", "home feed"}
                 ):
@@ -1155,6 +1304,10 @@ class SystemMonitor:
             detail = f"{active_filename} in {project_name}" if project_name else active_filename or cleaned_title
         elif activity == "pinterest":
             detail = cleaned_title or "Pinterest home feed"
+        elif activity == "messaging_call":
+            detail = cleaned_title
+        elif activity in {"streaming_media", "shopping"}:
+            detail = cleaned_title or activity.replace("_", " ")
 
         if activity == "spotify":
             detail = cleaned_title or "Spotify"
@@ -1170,20 +1323,33 @@ class SystemMonitor:
         detail = cls._word_boundary_limit(detail, 45)
         active_filename = cls._word_boundary_limit(active_filename, 45)
         project_name = cls._word_boundary_limit(project_name, 45)
+        is_messaging_call = bool(
+            re.search(r"\b(call|meeting|meet|conference)\b", normalized, re.IGNORECASE)
+        )
+        app_source = cls._detect_app_source(
+            f"{process_name} {normalized}".lower(),
+            activity,
+        )
+        if (
+            activity == "shopping"
+            and cls._FLIPKART_SEO_PREFIX in site_title.casefold()
+        ):
+            app_source = "flipkart"
         return ActiveWindowState(
             window_handle=window_handle,
             process_id=process_id,
             process_name=process_name,
             title=title,
             activity=activity,
-            app_source=cls._detect_app_source(
-                f"{process_name} {normalized}".lower(),
-                activity,
-            ),
+            app_source=app_source,
             fullscreen=fullscreen,
             error=error,
             detail=detail,
-            extra=f"tabs={len(browser_tabs)}" if browser_tabs else "",
+            extra=(
+                f"session={'call' if is_messaging_call else 'chat'}"
+                if activity == "messaging_call"
+                else f"tabs={len(browser_tabs)}" if browser_tabs else ""
+            ),
             browser_tabs=browser_tabs,
             active_filename=active_filename[:120],
             project_name=project_name[:120],
@@ -1268,9 +1434,88 @@ class SystemMonitor:
             "blender",
             "premiere",
             "capcut",
-        }
+            "netflix",
+            "crunchyroll",
+            "prime video",
+            "primevideo",
+            "disney+",
+            "disney plus",
+            "twitch",
+            "vlc",
+            "vlc media player",
+            "mpv",
+            "media player",
+            "whatsapp",
+            "telegram",
+            "discord",
+            "zoom",
+            "microsoft teams",
+            "teams",
+            "google meet",
+            "amazon",
+            "flipkart",
+            "myntra",
+            "ebay",
+            "steam store",
+            "task manager",
+            "windows settings",
+            "system settings",
+            "steam",
+            "epic games launcher",
+            "file explorer",
+            "windows explorer",
+            "recycle bin",
+        } | SystemMonitor._BROWSER_TITLE_SUFFIXES
         cleaned = re.sub(r"^\(\d+\)\s*", "", title.strip())
-        return SystemMonitor._strip_title_suffixes(cleaned, suffixes).strip(" -|—")
+        cleaned = SystemMonitor._strip_title_suffixes(cleaned, suffixes).strip(" -|—")
+        if cleaned.casefold() in {"discord", "gemini", "chatgpt", "claude"}:
+            return ""
+        return cleaned
+
+    @classmethod
+    def _clean_shopping_title(cls, title: str) -> str:
+        original_lowered = title.casefold()
+        cleaned = cls._strip_title_suffixes(
+            title,
+            {
+                "amazon",
+                "amazon.com",
+                "amazon.co.uk",
+                "amazon.in",
+                "flipkart",
+                "ebay",
+                "myntra",
+                "steam store",
+            },
+        ).strip(" -|—")
+        lowered = cleaned.casefold()
+        if not cleaned and "flipkart" in original_lowered:
+            return "Flipkart"
+        if not cleaned and re.search(r"\bamazon(?:\.[a-z.]+)?\b", original_lowered):
+            return "Amazon"
+        if cls._FLIPKART_SEO_PREFIX in lowered:
+            prefix_index = lowered.find(cls._FLIPKART_SEO_PREFIX)
+            if prefix_index == 0:
+                return "Flipkart"
+            cleaned = cleaned[:prefix_index].strip(" -|—,:")
+            return cleaned or "Flipkart"
+        amazon_prefix = re.match(
+            r"^amazon(?:\.[a-z.]+)?(?:\s*[:—|.-]\s*)(.*)$",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if amazon_prefix is not None:
+            product_or_seo = amazon_prefix.group(1).strip()
+            if not product_or_seo or re.match(
+                r"(?:online shopping|shop online|spend less|amazon prime)",
+                product_or_seo,
+                flags=re.IGNORECASE,
+            ):
+                return "Amazon"
+            return product_or_seo
+        if lowered in {"amazon", "amazon.com", "amazon.co.uk", "amazon.in"}:
+            return "Amazon"
+        return cls._clean_window_title(cleaned) or cleaned
 
     @staticmethod
     def _strip_title_suffixes(title: str, suffixes: set[str]) -> str:
@@ -1348,6 +1593,11 @@ class SystemMonitor:
     @classmethod
     def _detect_activity(cls, title: str) -> str:
         normalized_title = f" {title.strip().lower()} "
+        if any(
+            cls._matches_keyword(normalized_title, marker)
+            for marker in cls._ACTIVITY_KEYWORDS["messaging_call"]
+        ):
+            return "messaging_call"
         browser_title = any(
             cls._matches_keyword(title, keyword)
             for keyword in cls._BROWSER_KEYWORDS
@@ -1395,7 +1645,9 @@ class SystemMonitor:
 
     @classmethod
     def _detect_app_source(cls, title: str, activity: str) -> str:
-        source_activity = "browsing" if activity == "web_search" else activity
+        source_activity = (
+            "browsing" if activity in {"web_search", "idle_browsing"} else activity
+        )
         keywords = cls._ACTIVITY_KEYWORDS.get(source_activity, ())
         for keyword in keywords:
             if cls._matches_keyword(title, keyword):

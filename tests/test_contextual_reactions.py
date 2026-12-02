@@ -577,7 +577,62 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertEqual((music.activity, music.detail), ("youtube_music", "Artist - Song (MV)"))
         self.assertEqual((pin.activity, pin.detail), ("pinterest", "Pixel art character designs"))
         self.assertEqual((home.activity, home.detail), ("pinterest", "Pinterest home feed"))
-        self.assertEqual((ai_chat.activity, ai_chat.detail), ("ai_chat", "ChatGPT"))
+        self.assertEqual((ai_chat.activity, ai_chat.detail), ("ai_chat", ""))
+
+    def test_platform_only_titles_use_app_level_dialogue(self) -> None:
+        cases = (
+            ("Discord", "messaging_call"),
+            ("Gemini", "ai_chat"),
+            ("ChatGPT", "ai_chat"),
+            ("Claude", "ai_chat"),
+        )
+        for platform, activity in cases:
+            with self.subTest(platform=platform):
+                state = SystemMonitor._make_window_state(
+                    f"{platform} - {platform} - Zen Browser",
+                    1,
+                    1,
+                    "zen.exe",
+                    False,
+                )
+                self.assertEqual(state.activity, activity)
+                self.assertEqual(state.detail, "")
+                reaction = BrainEngine(seed=1).context_reaction(
+                    {
+                        "activity": state.activity,
+                        "detail": state.detail,
+                        "app_source": state.app_source,
+                        "active_window_title": state.title,
+                        "process_name": state.process_name,
+                    }
+                )
+                self.assertIn(platform, reaction["message"])
+                self.assertNotIn(
+                    f"{platform} on {platform}".casefold(),
+                    reaction["message"].casefold(),
+                )
+                self.assertNotIn(
+                    f"{platform} about “{platform}”".casefold(),
+                    reaction["message"].casefold(),
+                )
+
+    def test_app_platform_suffix_is_removed_after_page_title(self) -> None:
+        for platform, activity in (
+            ("Discord", "messaging_call"),
+            ("Gemini", "ai_chat"),
+            ("ChatGPT", "ai_chat"),
+            ("Claude", "ai_chat"),
+        ):
+            with self.subTest(platform=platform):
+                state = SystemMonitor._make_window_state(
+                    f"Useful topic - {platform} - Zen Browser",
+                    1,
+                    1,
+                    "zen.exe",
+                    False,
+                )
+                self.assertEqual(state.activity, activity)
+                self.assertEqual(state.detail, "Useful topic")
 
     def test_all_supported_ai_chat_sites_are_classified_separately(self) -> None:
         for provider in ("ChatGPT", "Gemini", "Claude", "Groq", "DeepSeek", "Perplexity", "Copilot"):
@@ -904,6 +959,80 @@ class ContextualReactionTests(unittest.TestCase):
         self.assertAlmostEqual(brain.current_activity_duration_seconds, 0.0)
         self.assertIn("A different trailer", next_video["message"])
         self.assertEqual(brain.last_mentioned_title, "A different trailer")
+
+    def test_long_activity_sessions_avoid_duplicate_lines_and_openers(self) -> None:
+        for activity, title, source in (
+            ("youtube_video", "Lost Echoes Trailer", "YouTube"),
+            ("spotify", "Night Drive", "Spotify"),
+        ):
+            with self.subTest(activity=activity), tempfile.TemporaryDirectory() as folder:
+                brain = BrainEngine(seed=17)
+                memory = PetMemory(Path(folder) / "pet.sqlite3")
+                telemetry = {
+                    "activity": activity,
+                    "detail": title,
+                    "media_title": title,
+                    "media_artist": "Pixel Dreams",
+                    "media_state": "playing",
+                    "app_source": source,
+                    "process_name": "chrome.exe" if activity == "youtube_video" else "spotify.exe",
+                }
+                messages: list[str] = []
+                prefixes: list[str] = []
+                for _ in range(25):
+                    reaction = brain.context_reaction(telemetry, memory)
+                    self.assertIsNotNone(reaction)
+                    message = reaction["message"]
+                    self.assertTrue(message.strip())
+                    self.assertLessEqual(len(message), 130)
+                    self.assertNotIn("{", message)
+                    self.assertNotIn("}", message)
+                    messages.append(message)
+                    prefix = reaction["_opener_prefix"]
+                    prefixes.append(prefix)
+                    memory.record_spoken_template(
+                        reaction["_template_id"],
+                        message,
+                        prefix,
+                    )
+
+                self.assertEqual(len(set(messages)), 25)
+                self.assertTrue(
+                    all(left != right for left, right in zip(prefixes, prefixes[1:]))
+                )
+                self.assertIn(title, messages[0])
+                self.assertTrue(all(title not in message for message in messages[1:]))
+
+    def test_ambient_commentary_pacing_increases_and_resets_on_content_switch(self) -> None:
+        app = PetApp.__new__(PetApp)
+        QObject.__init__(app)
+        app.chat_bubble = Mock()
+        app.chat_bubble.isVisible.return_value = False
+        app._pending_activity_reactions = []
+        app.reaction_worker = Mock()
+        telemetry = Mock(
+            activity="youtube_video",
+            activity_signature=("youtube_video", "video a", "youtube", "zen.exe"),
+        )
+        app._ambient_activity_signature = telemetry.activity_signature
+        app._ambient_commentary_count = 0
+        app._next_active_commentary_at = 0.0
+        with patch(
+            "main.time.monotonic",
+            side_effect=(100.0, 145.0, 220.0, 300.0),
+        ):
+            for _ in range(3):
+                app._check_idle_daydream(telemetry)
+            app._check_idle_daydream(
+                Mock(
+                    activity="youtube_video",
+                    activity_signature=("youtube_video", "video b", "youtube", "zen.exe"),
+                )
+            )
+
+        self.assertEqual(app.reaction_worker.submit.call_count, 3)
+        self.assertEqual(app._ambient_commentary_count, 0)
+        self.assertEqual(app._next_active_commentary_at, 325.0)
 
     def test_song_title_is_used_once_in_chill_mode(self) -> None:
         brain = BrainEngine(seed=3)

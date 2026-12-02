@@ -12,6 +12,62 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
+ACTIVITY_DISPLAY_NAMES = {
+    "idle_desktop": "the desktop",
+    "youtube_video": "YouTube",
+    "youtube_music": "YouTube Music",
+    "study_work": "studying/docs",
+    "github_work": "GitHub",
+    "creative_work": "creative work",
+    "ai_chat": "AI chat",
+    "file_explorer": "File Explorer",
+    "social_media": "social media",
+    "streaming_media": "streaming",
+    "messaging_call": "messaging/calls",
+    "system_tools": "system tools",
+    "zen_browser": "Zen Browser",
+    "helium": "Helium",
+    "web_search": "web searching",
+    "idle_browsing": "your browser",
+    "arc": "Arc",
+    "tor_browser": "Tor Browser",
+    "waterfox": "Waterfox",
+    "floorp": "Floorp",
+    "brave": "Brave",
+    "opera": "Opera",
+    "vivaldi": "Vivaldi",
+    "spotify": "Spotify",
+    "spotify_browsing": "Spotify",
+    "coding": "coding",
+    "gaming": "gaming",
+    "pinterest": "Pinterest",
+}
+GENERIC_TRACK_NAMES = frozenset(
+    {
+        "spotify",
+        "spotify free",
+        "spotify premium",
+        "youtube",
+        "youtube music",
+        "vlc",
+        "media player",
+    }
+)
+
+
+def humanize_activity_name(value: str) -> str:
+    """Convert a stored activity category into a recap-friendly label."""
+    normalized = " ".join(value.casefold().split())
+    return ACTIVITY_DISPLAY_NAMES.get(normalized, value)
+
+
+def is_generic_track_name(value: str) -> bool:
+    """Identify player/site labels that are not actual song titles."""
+    normalized = " ".join(value.casefold().split())
+    normalized = re.sub(r"\.exe$", "", normalized)
+    return not normalized or normalized in GENERIC_TRACK_NAMES
+
+
 class PetMemory:
     """Persist pet state and apply elapsed-time stat decay."""
 
@@ -25,7 +81,7 @@ class PetMemory:
         "pet": (0.0, 0.0, 12.0, 5),
         "play": (5.0, -12.0, 18.0, 8),
     }
-    _SCHEMA_VERSION = 5
+    _SCHEMA_VERSION = 6
 
     def __init__(self, database_path: str | Path | None = None, pet_name: str = "Pixel") -> None:
         migrate_legacy_database = database_path is None
@@ -176,6 +232,16 @@ class PetMemory:
                 )"""
             )
             connection.execute(
+                """CREATE TABLE IF NOT EXISTS spoken_template_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp REAL NOT NULL,
+                    template_id TEXT NOT NULL,
+                    normalized_line TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    opener_prefix TEXT NOT NULL DEFAULT ''
+                )"""
+            )
+            connection.execute(
                 """CREATE TABLE IF NOT EXISTS activity_sessions (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     activity TEXT NOT NULL,
@@ -235,6 +301,10 @@ class PetMemory:
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_response_phrases_type_timestamp "
                 "ON response_phrases(phrase_type, timestamp DESC, id DESC)"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_spoken_template_history_timestamp "
+                "ON spoken_template_history(timestamp DESC, id DESC)"
             )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_activity_sessions_activity "
@@ -436,6 +506,81 @@ class PetMemory:
             ).fetchall()
         return [str(row["message"]) for row in rows]
 
+    def record_spoken_template(
+        self,
+        template_id: str,
+        message: str,
+        opener_prefix: str = "",
+    ) -> None:
+        """Persist the template and rendered line that were actually spoken."""
+        cleaned_id = template_id.strip()
+        cleaned_message = " ".join(message.split())
+        if not cleaned_id:
+            raise ValueError("Template ID cannot be empty.")
+        if not cleaned_message:
+            raise ValueError("Spoken message cannot be empty.")
+        normalized = cleaned_message.casefold()
+        cleaned_prefix = " ".join(opener_prefix.casefold().split())[:100]
+        with self._connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO spoken_template_history
+                    (timestamp, template_id, normalized_line, message, opener_prefix)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (time.time(), cleaned_id, normalized, cleaned_message, cleaned_prefix),
+            )
+            connection.execute(
+                """
+                DELETE FROM spoken_template_history
+                WHERE id NOT IN (
+                    SELECT id FROM spoken_template_history
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT 30
+                )
+                """
+            )
+
+    def recent_spoken_templates(self, limit: int = 30) -> list[dict[str, str]]:
+        """Return recent template IDs, rendered lines, and opening prefixes."""
+        if limit < 1:
+            raise ValueError("Spoken-template limit must be positive.")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT template_id, normalized_line, message, opener_prefix
+                FROM spoken_template_history
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (min(limit, 30),),
+            ).fetchall()
+        return [
+            {
+                "template_id": str(row["template_id"]),
+                "normalized_line": str(row["normalized_line"]),
+                "message": str(row["message"]),
+                "opener_prefix": str(row["opener_prefix"]),
+            }
+            for row in rows
+        ]
+
+    def recent_opener_prefixes(self, limit: int = 30) -> list[str]:
+        """Return opening three-word prefixes from the newest spoken turns."""
+        if limit < 1:
+            raise ValueError("Opener-prefix limit must be positive.")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT opener_prefix FROM spoken_template_history
+                WHERE opener_prefix != ''
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """,
+                (min(limit, 30),),
+            ).fetchall()
+        return [str(row["opener_prefix"]) for row in rows]
+
     def recent_response_phrases(
         self,
         phrase_type: str,
@@ -556,7 +701,10 @@ class PetMemory:
         category = self._activity_category(normalized_activity)
         cleaned_app = " ".join((app or normalized_activity.replace("_", " ")).split())[:100]
         cleaned_detail = " ".join(detail.split())[:220]
-        is_song = normalized_activity in {"spotify", "youtube_music"}
+        is_song = (
+            normalized_activity in {"spotify", "youtube_music"}
+            and not is_generic_track_name(cleaned_detail)
+        )
 
         with self._connection() as connection:
             previous = connection.execute(
@@ -646,6 +794,15 @@ class PetMemory:
                 SELECT detail AS song, SUM(seconds) AS seconds
                 FROM daily_activity
                 WHERE day = ? AND is_song = 1 AND detail != ''
+                    AND lower(trim(detail)) NOT IN (
+                        'spotify',
+                        'spotify free',
+                        'spotify premium',
+                        'youtube',
+                        'youtube music',
+                        'vlc',
+                        'media player'
+                    )
                 GROUP BY detail
                 ORDER BY seconds DESC, detail
                 LIMIT 5
@@ -661,12 +818,24 @@ class PetMemory:
         categories.update(
             {str(row["category"]): float(row["seconds"]) for row in category_rows}
         )
+        top_songs = [
+            dict(row)
+            for row in song_rows
+            if not is_generic_track_name(str(row["song"]))
+        ]
+        top_apps = [
+            {
+                **dict(row),
+                "app": humanize_activity_name(str(row["app"])),
+            }
+            for row in app_rows
+        ]
         return {
             "day": target_day.isoformat(),
             "category_seconds": categories,
             "total_seconds": sum(categories.values()),
-            "top_apps": [dict(row) for row in app_rows],
-            "top_songs": [dict(row) for row in song_rows],
+            "top_apps": top_apps,
+            "top_songs": top_songs,
         }
 
     def get_companion_state(self) -> dict[str, Any]:

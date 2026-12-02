@@ -15,6 +15,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT.parent))
 
 from brain.dialogue import (
+    ACTIVITY_FOLLOW_UPS,
     ACTIVITY_OBSERVATIONS,
     AI_CHAT_DIALOGUE,
     ACTIVITIES,
@@ -22,7 +23,9 @@ from brain.dialogue import (
     GOAL_COMPLETE_DIALOGUE,
     MOODS,
     SPECIAL_DIALOGUE,
+    _FOLLOW_UP_NOUNS,
     compose_candidates,
+    safe_format,
 )
 
 DEFAULT_OUTPUT = ROOT / "tsundere_corpus.jsonl"
@@ -62,6 +65,50 @@ SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
             ("a synthwave mix", "various artists"),
         )
     ),
+    "file_explorer": tuple(
+        {"title": folder, "app": "File Explorer"}
+        for folder in ("Downloads", "Documents", "Pictures", "Music", "Recycle Bin")
+    ),
+    "streaming_media": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("Netflix", "the new mystery series"),
+            ("Crunchyroll", "an anime finale"),
+            ("Prime Video", "a sci-fi film"),
+            ("Twitch", "the live stream"),
+            ("VLC", "the downloaded movie"),
+        )
+    ),
+    "messaging_call": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("WhatsApp", "the group chat"),
+            ("Telegram", "the project update"),
+            ("Discord", "the study server"),
+            ("Zoom", "the weekly meeting"),
+            ("Microsoft Teams", "the planning call"),
+        )
+    ),
+    "shopping": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("Amazon", "a new keyboard"),
+            ("Flipkart", "the sale page"),
+            ("Myntra", "another outfit"),
+            ("eBay", "a retro computer"),
+            ("Steam Store", "a game on sale"),
+        )
+    ),
+    "system_tools": tuple(
+        {"title": title, "app": app}
+        for app, title in (
+            ("Task Manager", "CPU usage"),
+            ("Windows Settings", "display settings"),
+            ("Steam", "launcher settings"),
+            ("Epic Games Launcher", "the library"),
+            ("Task Manager", "memory usage"),
+        )
+    ),
     "youtube_video": tuple(
         {"title": title, "app": "YouTube"}
         for title in (
@@ -71,6 +118,14 @@ SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
             "a cooking lesson",
             "a science documentary",
         )
+    ),
+    "low_battery": tuple(
+        {"title": "low battery", "app": "Windows", "battery": value}
+        for value in (8, 12, 16, 19, 20)
+    ),
+    "tab_hoarder": tuple(
+        {"title": "browser tabs", "app": "Google Chrome", "tab_count": count, "ram_gb": ram}
+        for count, ram in ((20, "2.6"), (24, "3.1"), (31, "4.0"), (42, "5.2"), (57, "6.7"))
     ),
     "spotify": tuple(
         {"title": title, "artist": artist, "app": "Spotify"}
@@ -193,7 +248,7 @@ SCENARIOS: dict[str, tuple[dict[str, Any], ...]] = {
 }
 
 
-def iter_examples(example_count: int = 20_000) -> Iterator[dict[str, str]]:
+def iter_examples(example_count: int = 35_000) -> Iterator[dict[str, str]]:
     """Yield context/response pairs spanning every activity, mood, and clause set."""
     minimum = len(ACTIVITIES) * len(MOODS)
     if example_count < minimum:
@@ -212,13 +267,20 @@ def iter_examples(example_count: int = 20_000) -> Iterator[dict[str, str]]:
         mood = MOODS[mood_index]
         pattern_index = (index // minimum) % pattern_count
         entity_index = (index // cycle_length) % len(SCENARIOS[activity])
-        values = SCENARIOS[activity][entity_index]
+        values = dict(SCENARIOS[activity][entity_index])
+        values["time_of_day"] = ("morning", "afternoon", "late_night")[
+            pattern_index % 3
+        ]
+        values["familiarity_level"] = (
+            "new" if pattern_index % 2 == 0 else "trusted"
+        )
         candidates = compose_candidates(activity, values, mood)
         response = candidates[pattern_index % len(candidates)]
         context = (
             f"<ctx>activity={activity}|title={values.get('title', '')}|"
             f"artist={values.get('artist', '')}|app={values.get('app', '')}|"
             f"mood={mood}|ram_gb={values.get('ram_gb', '')}|"
+            f"time={values['time_of_day']}|familiarity={values['familiarity_level']}|"
             f"unread_count={values.get('unread_count', 0)}</ctx>"
         )
         yield {
@@ -252,7 +314,7 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
         for index, template in enumerate(templates):
             mood = MOODS[index % len(MOODS)]
             response = _limit_training_line(
-                template.format(**values),
+                safe_format(template, values),
                 max_characters=230 if kind == "daily_recap" else 125,
                 max_sentences=3 if kind == "daily_recap" else 2,
             )
@@ -277,6 +339,13 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
         "github_work",
         "study_work",
         "creative_work",
+        "file_explorer",
+        "streaming_media",
+        "messaging_call",
+        "shopping",
+        "system_tools",
+        "low_battery",
+        "tab_hoarder",
         "gaming",
         "idle_desktop",
         "stacked_notifications",
@@ -292,12 +361,33 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
             "app": values.get("app", "the foreground app"),
             "ram_gb": values.get("ram_gb", "8.0"),
             "unread_count": values.get("unread_count", 8),
+            "battery": values.get("battery", 14),
+            "tab_count": values.get("tab_count", 24),
         }
         for index, template in enumerate(ACTIVITY_OBSERVATIONS[kind]):
-            response = _limit_training_line(template.format(**rendered_values))
+            response = _limit_training_line(safe_format(template, rendered_values))
             context = (
                 f"<ctx>activity={kind}|app={rendered_values['app']}|"
                 f"title={rendered_values['title']}|"
+                f"mood={MOODS[index % len(MOODS)]}|time={('morning', 'afternoon', 'late_night')[index % 3]}|"
+                f"familiarity={'new' if index % 2 == 0 else 'trusted'}</ctx>"
+            )
+            yield {
+                "context": context,
+                "response": response,
+                "text": f"{context}<pet>{response}</pet>",
+            }
+        for index, template in enumerate(ACTIVITY_FOLLOW_UPS[kind]):
+            follow_up_values = {
+                "minutes": 5 + index * 3,
+                "activity_noun": _FOLLOW_UP_NOUNS.get(kind, "this activity"),
+            }
+            response = _limit_training_line(
+                safe_format(template, follow_up_values)
+            )
+            context = (
+                f"<ctx>activity={kind}|phase=follow_up|"
+                f"minutes={follow_up_values['minutes']}|"
                 f"mood={MOODS[index % len(MOODS)]}</ctx>"
             )
             yield {
@@ -316,7 +406,7 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
                     "a writing draft",
                 )[index % 4],
             }
-            response = _limit_training_line(template.format(**values))
+            response = _limit_training_line(safe_format(template, values))
             context = (
                 f"<ctx>activity=ai_chat|app={app}|title={values['title']}|"
                 f"mood={MOODS[index % len(MOODS)]}</ctx>"
@@ -329,7 +419,7 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
     for familiarity, templates in FOCUS_PRAISE.items():
         for index, template in enumerate(templates):
             values = {"goal": "finish the project report"}
-            response = _limit_training_line(template.format(**values))
+            response = _limit_training_line(safe_format(template, values))
             context = (
                 f"<ctx>activity=focus_praise|mood={MOODS[index % len(MOODS)]}|"
                 f"familiarity={familiarity}|goal={values['goal']}</ctx>"
@@ -342,7 +432,7 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
     for familiarity, templates in GOAL_COMPLETE_DIALOGUE.items():
         for index, template in enumerate(templates):
             values = {"goal": "finish the project report"}
-            response = _limit_training_line(template.format(**values))
+            response = _limit_training_line(safe_format(template, values))
             context = (
                 f"<ctx>activity=goal_complete|mood={MOODS[index % len(MOODS)]}|"
                 f"familiarity={familiarity}|goal={values['goal']}</ctx>"
@@ -356,7 +446,7 @@ def iter_feature_examples() -> Iterator[dict[str, str]]:
 
 def write_dataset(
     output_path: str | Path = DEFAULT_OUTPUT,
-    example_count: int = 20_000,
+    example_count: int = 35_000,
 ) -> int:
     destination = Path(output_path)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -379,7 +469,7 @@ def write_dataset(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--count", type=int, default=20_000)
+    parser.add_argument("--count", type=int, default=35_000)
     args = parser.parse_args()
     generated = write_dataset(args.output, args.count)
     print(f"Wrote {generated:,} original local examples to {args.output}")

@@ -74,6 +74,26 @@ class NotificationMemoryTests(unittest.TestCase):
                 ["I am not keeping score.", "Try again, dummy."],
             )
 
+    def test_spoken_template_history_persists_only_the_latest_thirty_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "pet.sqlite3"
+            memory = PetMemory(database_path)
+            for index in range(31):
+                memory.record_spoken_template(
+                    f"template-{index}",
+                    f"Response number {index}.",
+                    f"response number {index}",
+                )
+
+            reopened = PetMemory(database_path)
+            history = reopened.recent_spoken_templates()
+            recent_prefixes = reopened.recent_opener_prefixes(limit=1)
+
+        self.assertEqual(len(history), 30)
+        self.assertEqual(history[0]["template_id"], "template-30")
+        self.assertEqual(history[-1]["template_id"], "template-1")
+        self.assertEqual(recent_prefixes, ["response number 30"])
+
     def test_daily_activity_tracks_categories_apps_and_songs(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             memory = PetMemory(Path(temporary_directory) / "pet.sqlite3")

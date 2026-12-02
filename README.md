@@ -12,11 +12,14 @@ A tiny, fully offline desktop companion built with Python and PyQt6. The pet flo
 - SQLite persistence for name, hunger, energy, happiness, friendship XP, and chat history.
 - Local CPU, RAM, battery, clock, active-window, and coding-session telemetry.
 - Fast foreground-window switch detection, including window open/focus/close changes; Windows toast notifications are tracked only when the user grants listener access.
+- Everyday activity awareness for File Explorer, streaming services, calls and chats, shopping, system tools, study, creative work, and development.
 - Notification history stores normalized app categories and notification IDs, never notification titles or contents.
 - Offline dialogue built from original compositional response templates and a locally trained trigram scorer; it does not load PyTorch or download a language model at runtime.
 - App mentions and detected app/window changes use their matching activity-specific response pools; uncertain chat input gets a clarification instead of an unrelated intent guess.
 - Intent-aware emotional dialogue with supportive, playful, sleepy, and sarcastic tones plus anti-repeat response history.
 - Periodic, rate-limited proactive alerts for system and pet status.
+- Chat quick-tools for safe arithmetic and natural-language countdown reminders.
+- Compact tray quick controls, editable/reloadable local custom reactions, and optional synthesized 8-bit sound effects.
 - Optional **Start with Windows** setting in the pet's right-click menu.
 - A calm **Work Mode / Chill Mode** switch with a 25-minute focus sprint, an open-ended focus option, and gentle distraction callouts only during Work Mode.
 - A one-line current goal and sprint timer, persistent daily work/entertainment/game/idle summaries, and an on-demand end-of-day recap.
@@ -25,6 +28,8 @@ A tiny, fully offline desktop companion built with Python and PyQt6. The pet flo
 ## Privacy and offline operation
 
 The application makes no API calls and downloads no language model. Dialogue scoring is trained locally from `brain/dataset.json` and optional generated dialogue. Conversations and pet stats remain in a local SQLite database on the user's device.
+
+The expanded original dialogue corpus can be regenerated with `python brain\generate_dataset.py`; it emits at least 30,000 contextual examples. Custom reactions are stored in `%APPDATA%\RetroDeskPet\custom_lines.json` on Windows and reload automatically. Sound effects are synthesized in memory and can be muted from **Settings**.
 
 ## Setup
 
@@ -78,10 +83,14 @@ A desktop session is required for the transparent overlay. Some Linux window man
 
 ```text
 main.py                 Application wiring, background workers, modes, and focus timers
-ui/pet_window.py        Animated pet, one-line focus status, context menu, and tray
+ui/pet_window.py        Animated pet, one-line focus status, and context menu
+ui/tray.py              Compact system-tray controls
 ui/chat_bubble.py       Auto-hiding pixel speech panel and chat input
 core/memory.py          SQLite state, daily activity totals, goals, sprints, and familiarity
 core/sensors.py         Fast foreground events, periodic telemetry, Windows toast listener
+core/reminders.py       Natural timer parser and background countdown scheduler
+core/custom_lines.py    Validated, live-reloadable user dialogue
+core/sound.py           Procedural 8-bit WAV synthesis and optional playback
 core/resources.py       Source and PyInstaller resource path resolution
 brain/dataset.json      Intent examples, response pools, and alert templates
 brain/train.py          Local trigram scorer training

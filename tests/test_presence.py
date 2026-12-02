@@ -323,7 +323,13 @@ class PresenceFeatureTests(unittest.TestCase):
             settings = settings_action.menu()
             self.assertEqual(
                 [action.text() for action in settings.actions()],
-                ["Perch on Active Window", "Start with Windows", "Reset Position"],
+                [
+                    "Perch on Active Window",
+                    "Start with Windows",
+                    "Reset Position",
+                    "Edit Custom Lines...",
+                    "Sound Effects",
+                ],
             )
         finally:
             pet.close()

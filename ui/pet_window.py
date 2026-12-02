@@ -17,12 +17,11 @@ from PyQt6.QtCore import (
     QTimer,
     pyqtSignal,
 )
-from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QAction, QColor, QCursor, QFont, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QLabel,
     QMenu,
-    QSystemTrayIcon,
     QHBoxLayout,
     QWidget,
 )
@@ -309,6 +308,8 @@ class PetWindow(QWidget):
     goal_requested = pyqtSignal()
     recap_requested = pyqtSignal()
     reset_position_requested = pyqtSignal()
+    custom_lines_requested = pyqtSignal()
+    sound_effects_requested = pyqtSignal(bool)
     MOOD_STATES = {
         "annoyed": "sassy",
         "flustered": "happy",
@@ -365,11 +366,11 @@ class PetWindow(QWidget):
         )
         self.name_label.hide()
 
-        self._tray: QSystemTrayIcon | None = None
         self._tray_menu: QMenu | None = None
         self._autostart_action: QAction | None = None
         self._mode_action: QAction | None = None
         self._perching_action: QAction | None = None
+        self._sound_effects_action: QAction | None = None
         self._perching_enabled = False
         self._recent_pokes: list[float] = []
         self._pending_perch_position: QPoint | None = None
@@ -562,15 +563,6 @@ class PetWindow(QWidget):
 
     def _create_tray_icon(self) -> None:
         self._tray_menu = self._build_context_menu()
-        icon_path = SPRITE_DIR / "idle.png"
-        if not QSystemTrayIcon.isSystemTrayAvailable() or not icon_path.is_file():
-            return
-        icon = QIcon(str(icon_path))
-        self._tray = QSystemTrayIcon(icon, self)
-        self._tray.setToolTip("Retro Desktop Pet")
-        self._tray.setContextMenu(self._tray_menu)
-        self._tray.activated.connect(self._tray_activated)
-        self._tray.show()
 
     def _build_context_menu(self) -> QMenu:
         menu = QMenu(self)
@@ -584,6 +576,13 @@ class PetWindow(QWidget):
         mode = QAction("Switch to Work Mode (25m)", menu)
         goal = QAction("Set Current Goal...", menu)
         recap = QAction("Today's Recap & Stats", menu)
+        edit_custom_lines = QAction("Edit Custom Lines...", menu)
+        edit_custom_lines.triggered.connect(self.custom_lines_requested.emit)
+        sound_effects = QAction("Sound Effects", menu)
+        sound_effects.setCheckable(True)
+        sound_effects.setChecked(True)
+        sound_effects.toggled.connect(self.sound_effects_requested.emit)
+        self._sound_effects_action = sound_effects
         autostart = QAction("Start with Windows", menu)
         autostart.setCheckable(True)
         try:
@@ -620,10 +619,16 @@ class PetWindow(QWidget):
         settings.addAction(perching)
         settings.addAction(autostart)
         settings.addAction(reset_position)
+        settings.addAction(edit_custom_lines)
+        settings.addAction(sound_effects)
         menu.addSeparator()
         menu.addAction(quit_action)
         self._mode_action = mode
         return menu
+
+    def set_sound_effects_enabled(self, enabled: bool) -> None:
+        if self._sound_effects_action is not None:
+            self._sound_effects_action.setChecked(bool(enabled))
 
     def _request_goal(self) -> None:
         self.goal_requested.emit()
@@ -751,10 +756,6 @@ class PetWindow(QWidget):
             return
         super().mouseDoubleClickEvent(event)
 
-    def _tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
-        if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            self.setVisible(not self.isVisible())
-
     def showEvent(self, event: object) -> None:
         self.sprite._frame_timer.start()
         super().showEvent(event)
@@ -764,6 +765,4 @@ class PetWindow(QWidget):
         super().hideEvent(event)
 
     def closeEvent(self, event: object) -> None:
-        if self._tray is not None:
-            self._tray.hide()
         event.accept()
